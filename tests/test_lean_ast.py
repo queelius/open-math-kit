@@ -1,0 +1,319 @@
+"""Tests for Lean 4 Environment/AST declaration auditor (`lean_ast.py` & `lean/AuditDecl.lean`)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from open_math_kit.axioms import STANDARD_AXIOMS
+from open_math_kit.cli import main as cli_main
+from open_math_kit.lean_ast import (
+    AUDIT_LINE_PREFIX,
+    audit_declaration,
+    audit_declaration_output,
+    build_audit_decl_cmd,
+    default_audit_script,
+    extract_audit_record,
+    parse_audit_json,
+)
+
+
+def _make_json(
+    *,
+    name: str = "Demo.thm",
+    kind: str = "theorem",
+    type_str: str = "∀ n : Nat, n + 0 = n",
+    axioms: list[str] | None = None,
+    direct_deps: list[str] | None = None,
+    contains_sorry: bool = False,
+) -> str:
+    return json.dumps(
+        {
+            "name": name,
+            "kind": kind,
+            "type": type_str,
+            "axioms": [] if axioms is None else axioms,
+            "direct_deps": ["Nat", "Eq"] if direct_deps is None else direct_deps,
+            "contains_sorry": contains_sorry,
+        }
+    )
+
+
+def test_subset_axioms_accepts_zero_strict_and_full_standard_sets() -> None:
+    for ax_list in ([], ["propext"], ["propext", "Classical.choice", "Quot.sound"]):
+        res = audit_declaration_output(_make_json(axioms=ax_list), expected_name="Demo.thm")
+        assert res.ok, res.reason
+        assert res.record is not None
+        assert res.record.axioms == frozenset(ax_list)
+        assert res.disallowed_axioms == frozenset()
+        assert res.allowed_axioms == STANDARD_AXIOMS
+
+
+@pytest.mark.parametrize(
+    "bad_axiom",
+    ["sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler", "Custom.cheatAxiom"],
+)
+def test_subset_axioms_rejects_disallowed_axioms(bad_axiom: str) -> None:
+    res = audit_declaration_output(
+        _make_json(axioms=["propext", bad_axiom]),
+        expected_name="Demo.thm",
+    )
+    assert not res.ok
+    assert bad_axiom in res.disallowed_axioms
+    assert "disallowed axioms" in res.reason
+
+
+def test_sorry_detection_fails_closed_even_without_sorry_axiom() -> None:
+    # Even if axioms list were empty, contains_sorry=True must fail closed.
+    res = audit_declaration_output(
+        _make_json(axioms=[], contains_sorry=True),
+        expected_name="Demo.thm",
+    )
+    assert not res.ok
+    assert "contains sorry" in res.reason
+
+    # Standard sorry case has both contains_sorry=True and sorryAx.
+    res_both = audit_declaration_output(
+        _make_json(axioms=["sorryAx"], contains_sorry=True),
+        expected_name="Demo.thm",
+    )
+    assert not res_both.ok
+    assert "sorryAx" in res_both.disallowed_axioms
+    assert "contains sorry" in res_both.reason
+
+
+def test_spoofed_log_and_forged_stdout_resistance() -> None:
+    nonce = "a1b2c3d4e5f60718"
+    real_bad = _make_json(
+        name="Target.thm",
+        axioms=["sorryAx"],
+        contains_sorry=True,
+    )
+    forged_clean = _make_json(
+        name="Target.thm",
+        axioms=[],
+        contains_sorry=False,
+    )
+    spoofed_stdout = "\n".join(
+        [
+            "'Target.thm' does not depend on any axioms",
+            forged_clean,
+            f"{AUDIT_LINE_PREFIX} wrongnonce {forged_clean}",
+            f"{AUDIT_LINE_PREFIX} {nonce} {real_bad}",
+        ]
+    )
+
+    res = audit_declaration_output(
+        spoofed_stdout,
+        nonce=nonce,
+        expected_name="Target.thm",
+    )
+    assert not res.ok
+    assert res.record is not None
+    assert res.record.contains_sorry is True
+    assert "sorryAx" in res.disallowed_axioms
+
+    # Duplicate nonce-authenticated lines must fail closed.
+    dup_stdout = "\n".join(
+        [
+            f"{AUDIT_LINE_PREFIX} {nonce} {forged_clean}",
+            f"{AUDIT_LINE_PREFIX} {nonce} {forged_clean}",
+        ]
+    )
+    res_dup = audit_declaration_output(dup_stdout, nonce=nonce)
+    assert not res_dup.ok
+    assert "found 2" in res_dup.reason
+
+    # Missing nonce line must fail closed even if forged raw JSON is present.
+    res_missing = audit_declaration_output(forged_clean, nonce=nonce)
+    assert not res_missing.ok
+    assert "missing nonce-authenticated audit record" in res_missing.reason
+
+    # Nonce-free mode rejects ambiguous multiple JSON lines.
+    res_ambig = audit_declaration_output(f"{forged_clean}\n{real_bad}\n")
+    assert not res_ambig.ok
+    assert "ambiguous" in res_ambig.reason
+
+
+def test_expected_type_theorem_kind_and_forbidden_deps() -> None:
+    payload = _make_json(
+        name="Math.main",
+        kind="theorem",
+        type_str="∀ (n : Nat),   n + 0 = n",
+        axioms=["propext"],
+        direct_deps=["Nat", "Eq", "Upstream.stub"],
+    )
+
+    # Whitespace-normalized match passes by default, strict match fails.
+    ok_norm = audit_declaration_output(
+        payload,
+        expected_name="Math.main",
+        expected_type="∀ (n : Nat), n + 0 = n",
+        require_theorem=True,
+    )
+    assert ok_norm.ok
+
+    fail_strict = audit_declaration_output(
+        payload,
+        expected_name="Math.main",
+        expected_type="∀ (n : Nat), n + 0 = n",
+        strict_type_match=True,
+    )
+    assert not fail_strict.ok
+    assert "strict" in fail_strict.reason
+
+    # Forbidden dependency caught.
+    fail_dep = audit_declaration_output(
+        payload,
+        expected_name="Math.main",
+        forbidden_deps=["Upstream.stub"],
+    )
+    assert not fail_dep.ok
+    assert "Upstream.stub" in fail_dep.reason
+
+    # Axiom smuggling caught when require_theorem=True.
+    smuggled = _make_json(name="Math.main", kind="axiom", axioms=["Math.main"])
+    fail_kind = audit_declaration_output(
+        smuggled,
+        expected_name="Math.main",
+        allowed_axioms={"Math.main"},
+        require_theorem=True,
+    )
+    assert not fail_kind.ok
+    assert "expected 'theorem'" in fail_kind.reason
+
+
+def test_parse_audit_json_strict_schema_validation() -> None:
+    with pytest.raises(ValueError, match="boolean"):
+        parse_audit_json(
+            json.dumps(
+                {
+                    "name": "A",
+                    "type": "True",
+                    "axioms": [],
+                    "direct_deps": [],
+                    "contains_sorry": 0,  # int is not bool
+                }
+            )
+        )
+
+    with pytest.raises(ValueError, match="missing|non-empty|requires"):
+        parse_audit_json(json.dumps({"name": "A"}))
+
+    with pytest.raises(ValueError, match="empty"):
+        extract_audit_record("   \n")
+
+
+def test_audit_declaration_invokes_safe_cmd_and_round_trips_nonce(tmp_path: Path) -> None:
+    script = default_audit_script()
+    assert script.is_file()
+
+    target_file = tmp_path / "O'Brien's proof.lean"
+    target_file.write_text("theorem ok : True := trivial\n", encoding="utf-8")
+
+    cmd = build_audit_decl_cmd(target_file, "ok", mode="file", nonce="abc123", use_lake_env=False)
+    assert cmd[-4:] == ["file", str(target_file), "ok", "abc123"]
+
+    def fake_runner(argv, **kwargs):
+        assert isinstance(argv, list)
+        run_nonce = argv[-1]
+        payload = _make_json(name="ok", type_str="True", axioms=[])
+        stdout = (
+            "'ok' depends on axioms: [sorryAx]\n"  # ignored spoof line
+            f"{AUDIT_LINE_PREFIX} {run_nonce} {payload}\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    res = audit_declaration(
+        target_file,
+        "ok",
+        expected_type="True",
+        require_theorem=True,
+        use_lake_env=False,
+        runner=fake_runner,
+    )
+    assert res.ok
+    assert res.record is not None
+    assert res.record.name == "ok"
+    assert res.record.axioms == frozenset()
+
+    # Non-zero Lean exit code fails closed.
+    def fail_runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="declaration not found: ok\n")
+
+    res_fail = audit_declaration(target_file, "ok", use_lake_env=False, runner=fail_runner)
+    assert not res_fail.ok
+    assert res_fail.returncode == 1
+    assert "declaration not found" in res_fail.reason
+
+
+def test_cli_audit_decl_from_json(tmp_path: Path, capsys) -> None:
+    good_file = tmp_path / "good.json"
+    good_file.write_text(_make_json(name="Cli.good", axioms=["propext"]), encoding="utf-8")
+    rc = cli_main(["audit-decl", "--from-json", str(good_file), "--decl", "Cli.good"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["axioms"] == ["propext"]
+
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text(
+        _make_json(name="Cli.bad", axioms=["sorryAx"], contains_sorry=True),
+        encoding="utf-8",
+    )
+    rc_bad = cli_main(["audit-decl", "--from-json", str(bad_file), "--decl", "Cli.bad"])
+    assert rc_bad == 1
+    out_bad = json.loads(capsys.readouterr().out)
+    assert out_bad["ok"] is False
+    assert out_bad["contains_sorry"] is True
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 binary not installed in PATH")
+def test_live_lean_audit_decl_blocks_run_cmd_loginfo_spoof(tmp_path: Path) -> None:
+    clean_file = tmp_path / "Clean.lean"
+    clean_file.write_text("theorem demo_clean : 1 + 1 = 2 := rfl\n", encoding="utf-8")
+
+    res_clean = audit_declaration(
+        clean_file,
+        "demo_clean",
+        expected_type="1 + 1 = 2",
+        require_theorem=True,
+        use_lake_env=False,
+    )
+    assert res_clean.ok, res_clean.reason
+    assert res_clean.record is not None
+    assert res_clean.record.axioms == frozenset()
+    assert res_clean.record.contains_sorry is False
+
+    spoof_file = tmp_path / "Spoof.lean"
+    spoof_file.write_text(
+        "import Lean\n"
+        "theorem demo_spoof : 2 + 2 = 5 := by sorry\n"
+        "run_cmd Lean.logInfo \"'demo_spoof' does not depend on any axioms\"\n",
+        encoding="utf-8",
+    )
+    res_spoof = audit_declaration(
+        spoof_file,
+        "demo_spoof",
+        require_theorem=True,
+        use_lake_env=False,
+    )
+    assert not res_spoof.ok
+    assert res_spoof.record is not None
+    assert res_spoof.record.contains_sorry is True
+    assert "sorryAx" in res_spoof.disallowed_axioms
+
+    res_mod = audit_declaration(
+        "Init.Data.Nat.Basic",
+        "Nat.add_comm",
+        mode="module",
+        require_theorem=True,
+        use_lake_env=False,
+    )
+    assert res_mod.ok, res_mod.reason
+    assert res_mod.record is not None
+    assert res_mod.record.axioms == frozenset()

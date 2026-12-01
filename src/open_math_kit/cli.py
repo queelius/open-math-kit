@@ -23,6 +23,17 @@ from open_math_kit.hygiene import (
     check_lean_file,
     scan_repo_hygiene,
 )
+from open_math_kit.lean_ast import (
+    audit_declaration,
+    audit_declaration_output,
+)
+from open_math_kit.ledger import (
+    LedgerError,
+    check_state_file,
+    load_ledger,
+    render_state_markdown,
+    write_state_file,
+)
 from open_math_kit.zenodo import build_deterministic_zip, verify_zip_manifest
 
 _PRESETS = {
@@ -145,6 +156,100 @@ def _cmd_verify_zip(args: argparse.Namespace) -> int:
     return 0 if res.ok else 1
 
 
+def _cmd_audit_decl(args: argparse.Namespace) -> int:
+    allowed = set(STANDARD_AXIOMS) if not args.allow else set(args.allow)
+    forbidden_deps = tuple(args.forbid_dep or ())
+
+    if args.from_json is not None:
+        raw = (
+            sys.stdin.read()
+            if args.from_json == "-"
+            else Path(args.from_json).read_text(encoding="utf-8")
+        )
+        res = audit_declaration_output(
+            raw,
+            nonce=args.nonce,
+            expected_name=args.decl,
+            expected_type=args.expected_type,
+            strict_type_match=args.strict_type_match,
+            allowed_axioms=allowed,
+            require_theorem=args.require_theorem,
+            forbidden_deps=forbidden_deps,
+        )
+    else:
+        if not args.decl:
+            print("error: --decl is required when auditing a Lean file or module", file=sys.stderr)
+            return 2
+        if args.file and args.module:
+            print("error: specify only one of --file or --module", file=sys.stderr)
+            return 2
+        if not args.file and not args.module:
+            print("error: specify --file, --module, or --from-json", file=sys.stderr)
+            return 2
+
+        mode = "module" if args.module else "file"
+        target = args.module if args.module else args.file
+        res = audit_declaration(
+            target,
+            args.decl,
+            mode=mode,
+            project_root=Path(args.project_root) if args.project_root else None,
+            expected_type=args.expected_type,
+            strict_type_match=args.strict_type_match,
+            allowed_axioms=allowed,
+            require_theorem=args.require_theorem,
+            forbidden_deps=forbidden_deps,
+            audit_script=Path(args.audit_script) if args.audit_script else None,
+            lake_bin=args.lake_bin,
+            lean_bin=args.lean_bin,
+            use_lake_env=not args.no_lake_env,
+            timeout_sec=args.timeout,
+        )
+
+    print(json.dumps(res.to_dict(), indent=2))
+    return 0 if res.ok else 1
+
+
+def _cmd_render_state(args: argparse.Namespace) -> int:
+    source = Path(args.source)
+    try:
+        if args.check:
+            if args.output == "-":
+                print("error: --check requires a file path for --output, not '-'", file=sys.stderr)
+                return 2
+            res = check_state_file(
+                source,
+                Path(args.output),
+                title=args.title,
+                source_label=args.source_label,
+            )
+            if not res.ok:
+                print(res.reason, file=sys.stderr)
+                if res.diff:
+                    print(res.diff, file=sys.stderr, end="")
+                return 1
+            print(f"OK: {res.path} is up to date")
+            return 0
+
+        if args.output == "-":
+            records = load_ledger(source)
+            label = args.source_label if args.source_label is not None else source.name
+            sys.stdout.write(render_state_markdown(records, title=args.title, source_label=label))
+            return 0
+
+        out_path = write_state_file(
+            source,
+            Path(args.output),
+            title=args.title,
+            source_label=args.source_label,
+        )
+        print(f"Wrote {out_path}")
+        return 0
+    except LedgerError as exc:
+        print(f"Ledger error: {exc}", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="open-math-kit",
@@ -187,6 +292,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify-zip", help="Verify a ZIP archive against its MANIFEST.json")
     p_ver.add_argument("zip_path", help="Path to .zip archive")
     p_ver.set_defaults(func=_cmd_verify_zip)
+
+    p_aud = sub.add_parser(
+        "audit-decl",
+        help="Audit a Lean 4 declaration directly from Lean.Environment JSON",
+    )
+    p_aud.add_argument("--file", default=None, help="Path to Lean 4 source file to elaborate and audit")
+    p_aud.add_argument("--module", default=None, help="Compiled Lean 4 module name to import and audit")
+    p_aud.add_argument(
+        "--from-json",
+        default=None,
+        help="Path to AuditDecl.lean JSON/stdout output (or '-' for stdin)",
+    )
+    p_aud.add_argument("--decl", default=None, help="Target declaration name")
+    p_aud.add_argument("--nonce", default=None, help="Expected nonce prefix when using --from-json")
+    p_aud.add_argument("--expected-type", default=None, help="Expected declaration type expression")
+    p_aud.add_argument(
+        "--strict-type-match",
+        action="store_true",
+        help="Require exact byte-for-byte match against --expected-type",
+    )
+    p_aud.add_argument("--allow", action="append", help="Allowed axiom (repeatable)")
+    p_aud.add_argument(
+        "--require-theorem",
+        action="store_true",
+        help="Fail unless declaration kind is 'theorem'",
+    )
+    p_aud.add_argument(
+        "--forbid-dep",
+        action="append",
+        help="Forbidden direct dependency constant name (repeatable)",
+    )
+    p_aud.add_argument("--project-root", default=None, help="Lean project root directory")
+    p_aud.add_argument("--audit-script", default=None, help="Override path to AuditDecl.lean")
+    p_aud.add_argument("--lake-bin", default=None, help="Override lake executable")
+    p_aud.add_argument("--lean-bin", default=None, help="Override lean executable")
+    p_aud.add_argument("--no-lake-env", action="store_true", help="Invoke lean directly without 'lake env'")
+    p_aud.add_argument("--timeout", type=float, default=600.0, help="Lean audit timeout in seconds")
+    p_aud.set_defaults(func=_cmd_audit_decl)
+
+    p_state = sub.add_parser(
+        "render-state",
+        help="Render deterministic STATE.md from structured ledger records (or verify with --check)",
+    )
+    p_state.add_argument("source", help="Path to ledger .json/.yaml file or directory of record files")
+    p_state.add_argument(
+        "-o",
+        "--output",
+        default="STATE.md",
+        help="Output Markdown path (default: STATE.md; use '-' for stdout)",
+    )
+    p_state.add_argument("--title", default="Project State", help="Top-level Markdown heading")
+    p_state.add_argument("--source-label", default=None, help="Optional display label for the ledger source")
+    p_state.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit 1 with unified diff if output file is missing or stale",
+    )
+    p_state.set_defaults(func=_cmd_render_state)
 
     return parser
 

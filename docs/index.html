@@ -227,6 +227,14 @@
           <p><code>cluster.py</code> selects nodes dynamically from <code>clab status --json</code> or local hardware by capabilities, RAM/CPU headroom, and Slurm wall-time margin — zero hardcoded hostnames.</p>
         </div>
         <div class="card">
+          <h3>Environment/AST Decl Auditor</h3>
+          <p><code>lean/AuditDecl.lean</code> + <code>lean_ast.py</code> (<code>audit-decl</code>) inspect <code>Lean.Environment</code> directly via <code>Lean.collectAxioms</code> (Lean 4.16–4.36) with nonce-authenticated JSON — immune to <code>run_cmd logInfo</code> spoofing.</p>
+        </div>
+        <div class="card">
+          <h3>Ledger &amp; <code>STATE.md</code> Engine</h3>
+          <p><code>ledger.py</code> (<code>render-state</code>) validates JSON/YAML/directory contribution ledgers, renders deterministic zero-timestamp <code>STATE.md</code> summaries, and enforces freshness in CI via <code>--check</code> unified diffs.</p>
+        </div>
+        <div class="card">
           <h3>Deterministic Zenodo Archiver</h3>
           <p><code>zenodo.py</code> builds byte-reproducible ZIP packets with fixed UTC timestamps, <code>MANIFEST.json</code> SHA-256 verification, and HTML math escaping (so Zenodo never eats <code>0 &lt; &tau; &lt; 1</code>).</p>
         </div>

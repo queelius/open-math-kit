@@ -32,12 +32,14 @@ When AI coding agents (Claude Code, Codex, Cursor, Antigravity) tackle live form
 | Module | What It Does |
 |---|---|
 | [`axioms.py`](src/open_math_kit/axioms.py) | Sound **subset** `#print axioms` parser/checker (`axioms <= {"propext", "Classical.choice", "Quot.sound"}`), quote-safe concurrent batch Lean verifier keyed by relative path with fail-closed accounting, and `lean4checker --fresh` command/runner for untrusted PRs. |
+| [`lean_ast.py`](src/open_math_kit/lean_ast.py) + [`lean/AuditDecl.lean`](lean/AuditDecl.lean) | **Environment/AST-level Lean 4 declaration auditor** (compatible with Lean 4.16–4.36) inspecting `Lean.Environment` directly via `Lean.collectAxioms` with nonce-authenticated JSON output (`name`, `kind`, `type`, `axioms`, `direct_deps`, `contains_sorry`) — immune to `run_cmd logInfo` `#print axioms` text spoofing. |
 | [`hygiene.py`](src/open_math_kit/hygiene.py) | Comment-aware Lean 4 submission guard (`HygienePolicy` + `default`, `strict`, `pequalnp`, `lefttosolve` presets) checking `sorry`, `native_decide`, forbidden commands, `set_option` allowlists, size/numeral limits, and repo-wide leaked-path/token scanning. |
+| [`ledger.py`](src/open_math_kit/ledger.py) | Generalized contribution ledger loader (JSON, YAML, or directory of per-item `.json` files) with schema validation, summary tables by status/platform/family, deterministic `STATE.md` Markdown rendering (zero timestamps), and CI `--check` staleness diffs. |
 | [`cnf.py`](src/open_math_kit/cnf.py) | Clean DIMACS CNF builder with Tseitin gate encoders (`AND`, `OR`, `XOR`), pairwise & Sinz $O(n)$ sequential-counter at-most-one encodings, DIMACS serializer, model parser, and independent model verifier. |
 | [`cadical.py`](src/open_math_kit/cadical.py) | Multi-seed **CaDiCaL** SAT portfolio runner with immediate sibling cancellation on first SAT (`10`) / UNSAT (`20`) result and optional LRAT proof flags (`--unsat --lrat=true --binary=false`). |
 | [`cluster.py`](src/open_math_kit/cluster.py) | Capability-based compute node selector over `clab status --json` (or local CPU/RAM fallback) with Slurm `wall_remaining_sec` margins and env-driven shared-cache/scratch path resolution — zero hardcoded hostnames. |
 | [`zenodo.py`](src/open_math_kit/zenodo.py) | Byte-reproducible ZIP packet builder (fixed UTC timestamps, sorted entries, `0o644` perms, auto-generated `MANIFEST.json`), SHA-256 manifest verifier, and Zenodo HTML math escaper. |
-| [`cli.py`](src/open_math_kit/cli.py) | Unified `open-math-kit` CLI (`check-axioms`, `check-hygiene`, `scan-repo`, `select-node`, `pack-zenodo`, `verify-zip`). |
+| [`cli.py`](src/open_math_kit/cli.py) | Unified `open-math-kit` CLI (`check-axioms`, `audit-decl`, `check-hygiene`, `scan-repo`, `render-state`, `select-node`, `pack-zenodo`, `verify-zip`). |
 
 ### 2. C++20 Certificate Engine (`engines/`)
 
@@ -75,16 +77,23 @@ pytest -v
 # 1. Sound subset axiom check (0-axiom and propext-only proofs pass cleanly!)
 printf "'Demo.thm' depends on axioms: [propext]\n" | open-math-kit check-axioms -
 
-# 2. Lean 4 submission hygiene guard
+# 2. Environment/AST-level Lean 4 declaration audit (immune to logInfo spoofing)
+open-math-kit audit-decl --file path/to/Proof.lean --decl Demo.thm --require-theorem
+
+# 3. Lean 4 submission hygiene guard
 open-math-kit check-hygiene --preset lefttosolve path/to/Proof.lean
 
-# 3. Repository public-hygiene & secret scan
+# 4. Repository public-hygiene & secret scan
 open-math-kit scan-repo .
 
-# 4. Capability-based node selection
+# 5. Deterministic STATE.md generation + CI staleness check
+open-math-kit render-state contributions.yaml --output STATE.md
+open-math-kit render-state contributions.yaml --output STATE.md --check
+
+# 6. Capability-based node selection
 open-math-kit select-node --status-json status.json --cpus 8 --ram 16 --est 1800 --cap lean
 
-# 5. Deterministic Zenodo archive + SHA-256 verification
+# 7. Deterministic Zenodo archive + SHA-256 verification
 open-math-kit pack-zenodo ./staging ./dist/release-v1.0.0.zip --prefix release-v1.0.0
 open-math-kit verify-zip ./dist/release-v1.0.0.zip
 ```
