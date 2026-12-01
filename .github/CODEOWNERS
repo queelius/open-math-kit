@@ -1,0 +1,4 @@
+# Require maintainer review for CI workflows, agent playbooks, and skills.
+/.github/ @queelius
+/AGENTS.md @queelius
+/skills/ @queelius

@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "open-math-kit: Open-Source Lean 4 Certificate Engines, Verifiers, Agent Skills, and Field Guide for AI-Assisted Mathematics"
+message: "If you use open-math-kit or its Field Guide in your research or tooling, please cite it using this metadata."
+type: software
+authors:
+  - family-names: Towell
+    given-names: Alexander Richard
+    email: lex@metafunctor.com
+    orcid: "https://orcid.org/0000-0001-6443-9897"
+repository-code: "https://github.com/queelius/open-math-kit"
+url: "https://queelius.github.io/open-math-kit/"
+license: Apache-2.0
+version: "0.1.0"
+date-released: "2026-12-01"
+keywords:
+  - lean4
+  - formal-verification
+  - theorem-proving
+  - sat-solver
+  - ai-agents
+  - mathematics
+  - circuit-complexity

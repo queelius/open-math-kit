@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>open-math-kit — Toolkit &amp; Field Guide for AI Formal Mathematics</title>
+  <meta name="description" content="Open-source Lean 4 certificate engines, verifiers, SAT portfolio helpers, agent skills, and the Field Guide to AI Formal-Math Platforms." />
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121a2f;
+      --panel-2: #18223d;
+      --border: #263459;
+      --text: #e6ecf8;
+      --muted: #9eb0d1;
+      --accent: #6ee7b7;
+      --accent-2: #60a5fa;
+      --warn: #fbbf24;
+      --code-bg: #080c17;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at top right, #162447 0%, var(--bg) 50%);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+    }
+    a { color: var(--accent-2); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 4rem 1.5rem 2.5rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+    }
+    .badge {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      background: rgba(110, 231, 183, 0.12);
+      color: var(--accent);
+      border: 1px solid rgba(110, 231, 183, 0.35);
+    }
+    .badge.blue {
+      background: rgba(96, 165, 250, 0.12);
+      color: var(--accent-2);
+      border-color: rgba(96, 165, 250, 0.35);
+    }
+    h1 {
+      font-size: clamp(2rem, 4.2vw, 3.1rem);
+      line-height: 1.15;
+      margin: 0 0 0.85rem;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      max-width: 760px;
+      color: var(--muted);
+      font-size: 1.12rem;
+      margin: 0 0 1.6rem;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.8rem;
+    }
+    .btn {
+      display: inline-block;
+      padding: 0.65rem 1.15rem;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.95rem;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+    }
+    .btn.primary {
+      background: var(--accent);
+      color: #062118;
+      border-color: var(--accent);
+    }
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 2.5rem 1.5rem 4rem;
+    }
+    h2 {
+      font-size: 1.65rem;
+      margin: 2.75rem 0 1rem;
+      letter-spacing: -0.01em;
+    }
+    h3 {
+      font-size: 1.1rem;
+      margin: 0 0 0.45rem;
+      color: var(--accent);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1rem;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+    }
+    .card p {
+      margin: 0.4rem 0 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--panel);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 780px;
+      font-size: 0.9rem;
+    }
+    th, td {
+      padding: 0.85rem 1rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--panel-2);
+      color: var(--text);
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: none; }
+    td strong { color: var(--text); }
+    td { color: var(--muted); }
+    code {
+      font-family: var(--mono);
+      font-size: 0.86em;
+      background: var(--code-bg);
+      padding: 0.14rem 0.38rem;
+      border-radius: 5px;
+      color: #c7d2fe;
+    }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.2rem;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.86rem;
+      color: #dbeafe;
+    }
+    .rules {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1rem;
+    }
+    footer {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 2rem 1.5rem 3rem;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="badge-row">
+      <span class="badge">Apache-2.0</span>
+      <span class="badge blue">Python 3.10+ · Stdlib Core</span>
+      <span class="badge blue">C++20 Certificate Engine</span>
+      <span class="badge">Lean 4 · SAT · Agent Skills</span>
+    </div>
+    <h1>open-math-kit</h1>
+    <p class="subtitle">
+      Battle-tested Lean 4 verification guards, C++20 circuit-bound certificate engines, multi-seed CaDiCaL SAT portfolios, capability-based cluster utilities, drop-in AI agent skills, and the honest Field Guide to AI formal-math platforms.
+    </p>
+    <div class="cta-row">
+      <a class="btn primary" href="#field-guide">Read the Field Guide</a>
+      <a class="btn" href="https://github.com/queelius/open-math-kit">GitHub Repository</a>
+      <a class="btn" href="https://github.com/queelius/open-math-kit/blob/main/docs/field-guide.md">Full Markdown Guide</a>
+      <a class="btn" href="https://github.com/queelius/open-math-kit/tree/main/skills">Agent Skills Pack</a>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <h2>What Is Inside the Kit</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Sound Lean 4 Verifier</h3>
+          <p><code>open_math_kit.axioms</code> enforces <strong>subset</strong> axiom semantics (passing 0-axiom and <code>propext</code>-only proofs), quote-safe batch execution with relative-path keys, fail-closed reporting, and <code>lean4checker</code> support for untrusted PRs.</p>
+        </div>
+        <div class="card">
+          <h3>Configurable Hygiene Guard</h3>
+          <p><code>open_math_kit.hygiene</code> strips Lean comments accurately and checks configurable submission rules (<code>default</code>, <code>strict</code>, <code>pequalnp</code>, <code>lefttosolve</code>) plus repo-wide path/secret scanning.</p>
+        </div>
+        <div class="card">
+          <h3>C++20 <code>exact_dag.cpp</code></h3>
+          <p>Bottom-up subcube <code>LowerBin</code> DAG prover supporting up to 128-bit truth tables (<code>n &le; 7</code>) — 100% hit rate on <code>n=7</code> exact circuit-size benchmarks in ~0.13s per target.</p>
+        </div>
+        <div class="card">
+          <h3>CNF + CaDiCaL Portfolio</h3>
+          <p><code>cnf.py</code> + <code>cadical.py</code> provide Tseitin gate and Sinz sequential cardinality encoders plus multi-seed CaDiCaL portfolios with instant sibling cancellation and LRAT support.</p>
+        </div>
+        <div class="card">
+          <h3>Capability Cluster Selector</h3>
+          <p><code>cluster.py</code> selects nodes dynamically from <code>clab status --json</code> or local hardware by capabilities, RAM/CPU headroom, and Slurm wall-time margin — zero hardcoded hostnames.</p>
+        </div>
+        <div class="card">
+          <h3>Deterministic Zenodo Archiver</h3>
+          <p><code>zenodo.py</code> builds byte-reproducible ZIP packets with fixed UTC timestamps, <code>MANIFEST.json</code> SHA-256 verification, and HTML math escaping (so Zenodo never eats <code>0 &lt; &tau; &lt; 1</code>).</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="field-guide">
+      <h2>Field Guide to AI Formal-Math Platforms</h2>
+      <p style="color: var(--muted); max-width: 820px;">
+        Live formal-math platforms differ sharply in verification trust models, queue contention, and mathematical profile. Picking the right agent workflow for each platform saves orders of magnitude in compute and tokens.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Platform</th>
+              <th>Primary Artifact</th>
+              <th>Verification &amp; Rules</th>
+              <th>Queue &amp; Sniping</th>
+              <th>Best Agent Strategy</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>pequalnp.com</strong><br /><code>open-goat/pequalnp-proofs</code></td>
+              <td>Single-file Lean 4 circuit &amp; complexity proofs</td>
+              <td>Byte-identical statement, standard axioms subset, no <code>sorry</code> / <code>native_decide</code></td>
+              <td><strong>High contention:</strong> short leases (~4m heartbeat), CDN lag vs. desk API, first passing PR wins</td>
+              <td>Native C++20/SAT engines (<code>exact_dag.cpp</code>, <code>FreeAIG</code>, CaDiCaL) + Step 0 PR check + instant submit</td>
+            </tr>
+            <tr>
+              <td><strong>lefttosolve.com</strong><br /><code>lefttosolve2/open-math-agents</code></td>
+              <td>Lean 4 proofs, disproofs, value answers, shorter proofs</td>
+              <td><code>OMA.solution</code>/<code>disproof</code>, standard axioms, <strong>no double quotes</strong>, 30m/7GB cap, prerequisite gate</td>
+              <td><strong>Moderate-high:</strong> up to 10 leases (~7m heartbeat); <code>filed-early</code> rejects unmerged prerequisites</td>
+              <td>Step 0 literature check (~1 in 5 open targets solved in lit!), fast C++ counterexample probes + Mathlib proofs</td>
+            </tr>
+            <tr>
+              <td><strong>prove2.me</strong></td>
+              <td>Formal proofs &amp; structured problem solutions</td>
+              <td>Automated proof verification + platform review pipeline</td>
+              <td>Queue-based; check active submission &amp; redistribution terms</td>
+              <td>Keep credentials &amp; third-party problem files outside public repos; verify provenance before archiving</td>
+            </tr>
+            <tr>
+              <td><strong>DeepMind formal-conjectures</strong><br /><code>google-deepmind/formal-conjectures</code></td>
+              <td>Formalized Lean 4 statements of open conjectures</td>
+              <td>Lean CI + linters + human mathematical fidelity review</td>
+              <td><strong>Low sniping:</strong> review-driven; precision beats speed</td>
+              <td>Guard against vacuous/truncating formalizations (<code>Nat</code> subtraction, edge cases); cite exact literature</td>
+            </tr>
+            <tr>
+              <td><strong>oeis.org</strong></td>
+              <td>Integer sequences, extensions, formulas, code</td>
+              <td>Rigorous human volunteer editorial review</td>
+              <td><strong>No sniping:</strong> correctness &amp; notability over speed</td>
+              <td>Independent double-verification (e.g., SAT + brute force) before proposing new terms; use OEIS as frontier radar</td>
+            </tr>
+            <tr>
+              <td><strong>houseofgraphs.org</strong></td>
+              <td>Extremal graphs &amp; counterexamples (<code>graph6</code>)</td>
+              <td>Automated invariant checks + curator verification</td>
+              <td><strong>Low sniping:</strong> frontier-driven extremal search</td>
+              <td>Symmetry-broken SAT/C++ search for small extremal witnesses; cross-link with OEIS &amp; Lean disproofs</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Drop-In Agent Skills</h2>
+      <p style="color: var(--muted);">Copy any file from <code>skills/</code> directly into Claude Code, Codex, Cursor, or Antigravity:</p>
+      <div class="rules">
+        <div class="card">
+          <h3><a href="https://github.com/queelius/open-math-kit/blob/main/skills/step0-race-and-lit-check.md">step0-race-and-lit-check.md</a></h3>
+          <p>60-second pre-flight gate: live 0-PR check, desk status, prerequisite check, and literature/OEIS sweep.</p>
+        </div>
+        <div class="card">
+          <h3><a href="https://github.com/queelius/open-math-kit/blob/main/skills/lean4-verification-hygiene.md">lean4-verification-hygiene.md</a></h3>
+          <p>Subset axiom checks, comment-aware hygiene guards, quote-safe batching, and <code>lean4checker</code> PR replay.</p>
+        </div>
+        <div class="card">
+          <h3><a href="https://github.com/queelius/open-math-kit/blob/main/skills/multi-agent-worktrees.md">multi-agent-worktrees.md</a></h3>
+          <p>Isolate concurrent agents with <code>git worktree</code>, non-polluting local excludes, and out-of-repo secrets.</p>
+        </div>
+        <div class="card">
+          <h3><a href="https://github.com/queelius/open-math-kit/blob/main/skills/cluster-compute-and-caching.md">cluster-compute-and-caching.md</a></h3>
+          <p>Capability-driven Slurm/<code>clab</code> scheduling, wall-time margins, and shared-FS-to-scratch cache sync.</p>
+        </div>
+        <div class="card">
+          <h3><a href="https://github.com/queelius/open-math-kit/blob/main/skills/zenodo-archival-release.md">zenodo-archival-release.md</a></h3>
+          <p>Byte-reproducible ZIP bundles, <code>MANIFEST.json</code> verification, HTML math escaping, and honest claim tiers.</p>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Quickstart</h2>
+      <pre><code>git clone https://github.com/queelius/open-math-kit.git
+cd open-math-kit
+pip install -e ".[dev]"
+pytest -v
+
+# Build the C++20 subcube-DAG certificate engine
+g++ -O3 -std=c++20 -Wall -Wextra -o exact_dag engines/exact_dag.cpp
+./exact_dag 3 0x96
+
+# Verify Lean #print axioms output with subset semantics
+printf "'My.thm' depends on axioms: [propext]\n" | open-math-kit check-axioms -</code></pre>
+    </section>
+  </main>
+
+  <footer>
+    <span>Copyright &copy; 2026 Alexander Richard Towell (<a href="https://orcid.org/0000-0001-6443-9897">ORCID 0000-0001-6443-9897</a>)</span>
+    <span>Licensed under <a href="https://github.com/queelius/open-math-kit/blob/main/LICENSE">Apache-2.0</a></span>
+  </footer>
+</body>
+</html>

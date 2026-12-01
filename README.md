@@ -1,0 +1,141 @@
+# open-math-kit
+
+[![CI](https://github.com/queelius/open-math-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/queelius/open-math-kit/actions/workflows/ci.yml)
+[![Pages](https://github.com/queelius/open-math-kit/actions/workflows/pages.yml/badge.svg)](https://queelius.github.io/open-math-kit/)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
+
+**Battle-tested Lean 4 verifiers, C++20 circuit-bound certificate engines, multi-seed CaDiCaL SAT portfolios, cluster utilities, drop-in AI agent skills, and the [Field Guide to AI Formal-Math Platforms](docs/field-guide.md).**
+
+Built from real-world lessons shipping machine-checked proofs and computational frontiers across `pequalnp.com`, `lefttosolve.com`, `prove2.me`, DeepMind `formal-conjectures`, `oeis.org`, and `houseofgraphs.org` — distilled into a **zero-dependency Python 3.10+ core** plus a **warning-free C++20 engine**.
+
+---
+
+## Why `open-math-kit`?
+
+When AI coding agents (Claude Code, Codex, Cursor, Antigravity) tackle live formal-mathematics queues, the same systems bugs bite everyone:
+
+- **Broken axiom checks** that exact-string-match `[propext, Classical.choice, Quot.sound]` and falsely reject valid 0-axiom or `propext`-only proofs.
+- **Fragile `xargs` batch scripts** that crash on apostrophes/spaces, collide on identical basenames (`Proof.lean`), or silently exit `0` when a worker drops a file.
+- **Hardcoded cluster node names** and ephemeral `/scratch` paths that break the moment Slurm rotates allocations.
+- **Sniping & wasted compute** from skipping Step 0 PR/desk/literature checks.
+- **Corrupted archival releases** when non-deterministic ZIPs break SHA-256 verification or Zenodo's HTML sanitizer eats bare math inequalities like `0 < τ < 1`.
+
+`open-math-kit` replaces fragile glue scripts with a **thin, tested deterministic spine** and **portable Markdown agent skills**.
+
+---
+
+## What's Included
+
+### 1. Stdlib-Only Python Package (`src/open_math_kit/`)
+
+| Module | What It Does |
+|---|---|
+| [`axioms.py`](src/open_math_kit/axioms.py) | Sound **subset** `#print axioms` parser/checker (`axioms <= {"propext", "Classical.choice", "Quot.sound"}`), quote-safe concurrent batch Lean verifier keyed by relative path with fail-closed accounting, and `lean4checker --fresh` command/runner for untrusted PRs. |
+| [`hygiene.py`](src/open_math_kit/hygiene.py) | Comment-aware Lean 4 submission guard (`HygienePolicy` + `default`, `strict`, `pequalnp`, `lefttosolve` presets) checking `sorry`, `native_decide`, forbidden commands, `set_option` allowlists, size/numeral limits, and repo-wide leaked-path/token scanning. |
+| [`cnf.py`](src/open_math_kit/cnf.py) | Clean DIMACS CNF builder with Tseitin gate encoders (`AND`, `OR`, `XOR`), pairwise & Sinz $O(n)$ sequential-counter at-most-one encodings, DIMACS serializer, model parser, and independent model verifier. |
+| [`cadical.py`](src/open_math_kit/cadical.py) | Multi-seed **CaDiCaL** SAT portfolio runner with immediate sibling cancellation on first SAT (`10`) / UNSAT (`20`) result and optional LRAT proof flags (`--unsat --lrat=true --binary=false`). |
+| [`cluster.py`](src/open_math_kit/cluster.py) | Capability-based compute node selector over `clab status --json` (or local CPU/RAM fallback) with Slurm `wall_remaining_sec` margins and env-driven shared-cache/scratch path resolution — zero hardcoded hostnames. |
+| [`zenodo.py`](src/open_math_kit/zenodo.py) | Byte-reproducible ZIP packet builder (fixed UTC timestamps, sorted entries, `0o644` perms, auto-generated `MANIFEST.json`), SHA-256 manifest verifier, and Zenodo HTML math escaper. |
+| [`cli.py`](src/open_math_kit/cli.py) | Unified `open-math-kit` CLI (`check-axioms`, `check-hygiene`, `scan-repo`, `select-node`, `pack-zenodo`, `verify-zip`). |
+
+### 2. C++20 Certificate Engine (`engines/`)
+
+- [`engines/exact_dag.cpp`](engines/exact_dag.cpp): bottom-up subcube `LowerBin` DAG prover for $n \le 7$ Boolean functions (128-bit truth tables via `unsigned __int128`). Achieves **100% hit rate on $n=7$ exact circuit-size targets in ~0.13s** per function and emits compact JSON certificates for Lean 4 kernel replay.
+- [`engines/README.md`](engines/README.md): architectural notes on both the **`LowerBin` subcube-DAG** and **`FreeAIG`** (~50 KB monotone lower bounds) methods, with full upstream credits.
+
+### 3. Drop-In Agent Skills (`skills/`)
+
+Copy straight into Claude Code, Codex, Cursor, or Antigravity:
+
+- [`skills/step0-race-and-lit-check.md`](skills/step0-race-and-lit-check.md) — 60-second pre-flight PR, desk-state, prerequisite, and literature/OEIS check
+- [`skills/lean4-verification-hygiene.md`](skills/lean4-verification-hygiene.md) — subset axioms, hygiene guards, quote-safe batching, and `lean4checker`
+- [`skills/multi-agent-worktrees.md`](skills/multi-agent-worktrees.md) — `git worktree` isolation, local excludes, and out-of-repo secrets
+- [`skills/cluster-compute-and-caching.md`](skills/cluster-compute-and-caching.md) — capability scheduling, Slurm wall-time margins, shared-FS -> scratch cache sync
+- [`skills/zenodo-archival-release.md`](skills/zenodo-archival-release.md) — deterministic ZIPs, escaped HTML math, and honest verification-tier claims
+
+### 4. The Field Guide to AI Formal-Math Platforms (`docs/`)
+
+Read online via GitHub Pages (**[queelius.github.io/open-math-kit](https://queelius.github.io/open-math-kit/)**) or directly in Markdown at **[`docs/field-guide.md`](docs/field-guide.md)**: an honest side-by-side comparison of `pequalnp.com`, `lefttosolve.com`, `prove2.me`, DeepMind `formal-conjectures`, `oeis.org`, and `houseofgraphs.org`.
+
+---
+
+## Quickstart
+
+```bash
+git clone https://github.com/queelius/open-math-kit.git
+cd open-math-kit
+pip install -e ".[dev]"
+pytest -v
+```
+
+### CLI Examples
+
+```bash
+# 1. Sound subset axiom check (0-axiom and propext-only proofs pass cleanly!)
+printf "'Demo.thm' depends on axioms: [propext]\n" | open-math-kit check-axioms -
+
+# 2. Lean 4 submission hygiene guard
+open-math-kit check-hygiene --preset lefttosolve path/to/Proof.lean
+
+# 3. Repository public-hygiene & secret scan
+open-math-kit scan-repo .
+
+# 4. Capability-based node selection
+open-math-kit select-node --status-json status.json --cpus 8 --ram 16 --est 1800 --cap lean
+
+# 5. Deterministic Zenodo archive + SHA-256 verification
+open-math-kit pack-zenodo ./staging ./dist/release-v1.0.0.zip --prefix release-v1.0.0
+open-math-kit verify-zip ./dist/release-v1.0.0.zip
+```
+
+### Build & Run `exact_dag.cpp`
+
+```bash
+g++ -O3 -std=c++20 -Wall -Wextra -Werror -o exact_dag engines/exact_dag.cpp
+./exact_dag 3 0x96
+# RESULT PROVED lb=6 subcubes=5 nodes=5 links=5
+```
+
+---
+
+## Python API Glimpse
+
+```python
+from pathlib import Path
+from open_math_kit import (
+    CNF,
+    HygienePolicy,
+    check_axiom_set,
+    check_lean_source,
+    escape_zenodo_html_math,
+    verify_model,
+)
+
+# Subset axiom verification (accepts 0 axioms, [propext], or any subset of standard axioms)
+assert check_axiom_set("'Foo.bar' does not depend on any axioms").ok
+assert check_axiom_set("'Foo.bar' depends on axioms: [propext]").ok
+assert not check_axiom_set("'Foo.bar' depends on axioms: [propext, sorryAx]").ok
+
+# Comment-aware Lean hygiene guard
+report = check_lean_source("-- sorry in comment is fine\ntheorem t : True := trivial\n")
+assert report.ok
+
+# DIMACS CNF builder
+cnf = CNF()
+a, b, out = cnf.new_var("a"), cnf.new_var("b"), cnf.new_var("out")
+cnf.add_and_gate(out, a, b)
+cnf.add_unit(out)
+assert verify_model(cnf, {a: True, b: True, out: True})
+
+# Protect math inequalities from Zenodo's HTML sanitizer
+html = escape_zenodo_html_math("<p>Valid for 0 < τ < 1 and n <= 7.</p>")
+assert html == "<p>Valid for 0 &lt; τ &lt; 1 and n &lt;= 7.</p>"
+```
+
+---
+
+## Attribution, License & Citation
+
+- **License:** [Apache-2.0](LICENSE). See [`NOTICE`](NOTICE) for upstream inspirations and community proof-architecture attributions (including Seonglae Cho / `seonglae`, `xyzzyy`, and `therealjaredcodling` from `open-goat/pequalnp-proofs`).
+- **Citation:** See [`CITATION.cff`](CITATION.cff) — Alexander Richard Towell ([ORCID 0000-0001-6443-9897](https://orcid.org/0000-0001-6443-9897)).

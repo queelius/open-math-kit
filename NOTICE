@@ -1,0 +1,27 @@
+open-math-kit
+Copyright 2026 Alexander Richard Towell
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party inspirations and upstream attributions:
+
+- engines/exact_dag.cpp:
+  Implements a bottom-up C++20 subcube-DAG certificate generator targeting the
+  LowerBin / lowerDagF Lean 4 kernel verification architecture introduced in
+  open-goat/pequalnp-proofs (Apache-2.0), specifically adapted to match the
+  merged proof V_meta_94657__k11.lean by Seonglae Cho (GitHub: seonglae,
+  open-goat/pequalnp-proofs PR #92490).
+
+- engines/README.md (FreeAIG methodology discussion):
+  References the FreeAIG / ofSearchReject monotone lower-bound Lean 4 proof
+  lineage in open-goat/pequalnp-proofs (Apache-2.0), credited to GitHub users
+  xyzzyy (PR #88922) and therealjaredcodling (PR #48758).
+
+- Platform presets and Field Guide documentation:
+  References public verification rules and workflows of open-goat/pequalnp-proofs
+  (pequalnp.com, Apache-2.0), lefttosolve2/open-math-agents (lefttosolve.com,
+  Apache-2.0), google-deepmind/formal-conjectures (Apache-2.0), prove2.me,
+  oeis.org, and houseofgraphs.org.
+
+- SAT portfolio wrapper (src/open_math_kit/cadical.py):
+  Interfaces via subprocess with the external CaDiCaL SAT solver (MIT License,
+  Armin Biere et al.); CaDiCaL itself is not bundled in this repository.
