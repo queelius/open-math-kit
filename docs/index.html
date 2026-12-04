@@ -227,8 +227,8 @@
           <p><code>cluster.py</code> selects nodes dynamically from <code>clab status --json</code> or local hardware by capabilities, RAM/CPU headroom, and Slurm wall-time margin — zero hardcoded hostnames.</p>
         </div>
         <div class="card">
-          <h3>Environment/AST Decl Auditor</h3>
-          <p><code>lean/AuditDecl.lean</code> + <code>lean_ast.py</code> (<code>audit-decl</code>) inspect <code>Lean.Environment</code> directly via <code>Lean.collectAxioms</code> (Lean 4.16–4.36) with nonce-authenticated JSON — immune to <code>run_cmd logInfo</code> spoofing.</p>
+          <h3>Declaration Auditor &amp; Proof Checker</h3>
+          <p><code>audit-decl</code> and <code>check-proof</code> compile the candidate in one process and kernel-replay its <code>.olean</code> in another that runs no candidate code, then bind the proof to a trusted statement <code>Expr</code> for <code>Expr</code> (tested on Lean 4.16–4.36).</p>
         </div>
         <div class="card">
           <h3>Ledger &amp; <code>STATE.md</code> Engine</h3>

@@ -208,19 +208,22 @@ def test_parse_audit_json_strict_schema_validation() -> None:
         extract_audit_record("   \n")
 
 
-def test_audit_declaration_invokes_safe_cmd_and_round_trips_nonce(tmp_path: Path) -> None:
+def test_audit_declaration_compiles_and_audits_in_separate_processes(tmp_path: Path) -> None:
     script = default_audit_script()
     assert script.is_file()
 
     target_file = tmp_path / "O'Brien's proof.lean"
     target_file.write_text("theorem ok : True := trivial\n", encoding="utf-8")
 
-    cmd = build_audit_decl_cmd(target_file, "ok", mode="file", nonce="abc123", use_lake_env=False)
-    assert cmd[-4:] == ["file", str(target_file), "ok", "abc123"]
+    calls: list[list[str]] = []
 
     def fake_runner(argv, **kwargs):
         assert isinstance(argv, list)
-        run_nonce = argv[-1]
+        calls.append(list(argv))
+        if "-o" in argv:  # compile step: runs candidate code, must not see the nonce
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"olean")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        run_nonce = next(a.split("=", 1)[1] for a in argv if a.startswith("nonce="))
         payload = _make_json(name="ok", type_str="True", axioms=[])
         stdout = (
             "'ok' depends on axioms: [sorryAx]\n"  # ignored spoof line
@@ -236,19 +239,35 @@ def test_audit_declaration_invokes_safe_cmd_and_round_trips_nonce(tmp_path: Path
         use_lake_env=False,
         runner=fake_runner,
     )
-    assert res.ok
+    assert res.ok, res.reason
     assert res.record is not None
     assert res.record.name == "ok"
     assert res.record.axioms == frozenset()
 
-    # Non-zero Lean exit code fails closed.
+    compile_argv, audit_argv = calls
+    assert not any(a.startswith("nonce=") for a in compile_argv)
+    assert audit_argv[audit_argv.index("module") + 1] == "Candidate"
+    assert any(a.startswith("path=") and a.endswith("build") for a in audit_argv)
+
+    # Non-zero Lean exit code from the auditor fails closed.
     def fail_runner(argv, **kwargs):
+        if "-o" in argv:
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"olean")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         return subprocess.CompletedProcess(argv, 1, stdout="", stderr="declaration not found: ok\n")
 
     res_fail = audit_declaration(target_file, "ok", use_lake_env=False, runner=fail_runner)
     assert not res_fail.ok
     assert res_fail.returncode == 1
     assert "declaration not found" in res_fail.reason
+
+    # A compile step that exits 0 without writing an .olean also fails closed.
+    def no_olean_runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    res_none = audit_declaration(target_file, "ok", use_lake_env=False, runner=no_olean_runner)
+    assert not res_none.ok
+    assert "no .olean" in res_none.reason
 
 
 def test_cli_audit_decl_from_json(tmp_path: Path, capsys) -> None:
@@ -277,10 +296,11 @@ def test_live_lean_audit_decl_blocks_run_cmd_loginfo_spoof(tmp_path: Path) -> No
     clean_file = tmp_path / "Clean.lean"
     clean_file.write_text("theorem demo_clean : 1 + 1 = 2 := rfl\n", encoding="utf-8")
 
+    # No expected_type here: the display string is notation-free on Lean >= 4.29
+    # (extensions are not loaded for untrusted modules); identity is structural.
     res_clean = audit_declaration(
         clean_file,
         "demo_clean",
-        expected_type="1 + 1 = 2",
         require_theorem=True,
         use_lake_env=False,
     )
@@ -317,3 +337,25 @@ def test_live_lean_audit_decl_blocks_run_cmd_loginfo_spoof(tmp_path: Path) -> No
     assert res_mod.ok, res_mod.reason
     assert res_mod.record is not None
     assert res_mod.record.axioms == frozenset()
+
+
+
+def test_audit_process_aborts_on_panic(tmp_path: Path) -> None:
+    # A panic lets Lean continue with a default value; the auditor must stop instead.
+    target_file = tmp_path / "Ok.lean"
+    target_file.write_text("theorem ok : True := trivial\n", encoding="utf-8")
+    calls: list[dict] = []
+
+    def fake_runner(argv, **kwargs):
+        calls.append({"argv": list(argv), **kwargs})
+        if "-o" in argv:
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 1, "", "stop here")
+
+    audit_declaration(target_file, "ok", use_lake_env=False, runner=fake_runner)
+    audit_calls = [c for c in calls if "--run" in c["argv"]]
+    assert audit_calls, calls
+    assert audit_calls[0]["env"]["LEAN_ABORT_ON_PANIC"] == "1"
+    # A compiled candidate must not be replaced by a trusted module of the same name.
+    assert "require-untrusted" in audit_calls[0]["argv"]

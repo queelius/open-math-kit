@@ -36,11 +36,17 @@ from open_math_kit.hygiene import (
 )
 from open_math_kit.lean_ast import (
     AUDIT_LINE_PREFIX,
+    CompileResult,
     DeclAuditRecord,
     DeclAuditResult,
+    HoleInfo,
+    ProofCheckResult,
     audit_declaration,
     audit_declaration_output,
     build_audit_decl_cmd,
+    check_proof_against_statement,
+    compare_statement_closures,
+    compile_lean_module,
     default_audit_script,
     evaluate_audit_record,
     extract_audit_record,
@@ -68,7 +74,7 @@ from open_math_kit.zenodo import (
     verify_zip_manifest,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -108,9 +114,15 @@ __all__ = [
     "AUDIT_LINE_PREFIX",
     "DeclAuditRecord",
     "DeclAuditResult",
+    "CompileResult",
+    "HoleInfo",
+    "ProofCheckResult",
     "audit_declaration",
     "audit_declaration_output",
     "build_audit_decl_cmd",
+    "check_proof_against_statement",
+    "compare_statement_closures",
+    "compile_lean_module",
     "default_audit_script",
     "evaluate_audit_record",
     "extract_audit_record",

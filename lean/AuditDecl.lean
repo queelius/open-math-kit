@@ -1,30 +1,61 @@
 /-
-AuditDecl.lean — Standalone Lean 4 Environment/AST declaration auditor.
+AuditDecl.lean — Lean 4 declaration auditor (Lean 4.16 through 4.36, core APIs only).
 
-Compatible with Lean 4.16 through 4.36 (uses only core `Lean` APIs, no Mathlib
-dependency). Inspects the elaborated `Lean.Environment` directly via
-`Lean.collectAxioms` and emits structured JSON for a target declaration:
+Threat model. A candidate `.lean` file can run arbitrary code while it is
+elaborated (`run_cmd`, `#eval`, `initialize`, macros). That code can print
+anything, read this process's argv, and add declarations to its environment
+without kernel checking. So this auditor never elaborates candidate source.
+Callers compile the candidate in a *separate* process (`lean -o`), and this
+program only reads the resulting `.olean` as data:
 
-  {"name": "...", "kind": "...", "type": "...", "axioms": [...],
-   "direct_deps": [...], "contains_sorry": false}
+  1. The import graph is walked from the candidate module. Each module is
+     classified by where its `.olean` resolves: under the toolchain's `lib/lean`
+     or a `--trusted-path` prefix it is trusted, otherwise untrusted. The
+     toolchain directory is searched first, so an untrusted directory cannot
+     shadow a toolchain module name.
+  2. Untrusted modules are read with `readModuleData`, as plain data. They are
+     never passed to `importModules`, which on older toolchains (4.16) loads
+     environment extensions and so evaluates code stored in the module (parser
+     and delaborator attributes). Module-system (split) `.olean` files are not
+     accepted for untrusted modules.
+  3. The trusted base is `importModules` of the trusted modules only; every
+     module it loads must itself resolve to a trusted path.
+  4. All untrusted constants are re-sent to the kernel (`Environment.replay`)
+     on top of the base. The `.olean` is the candidate's own data and replay
+     builds inductive blocks from it, so after replay the kernel's environment
+     must hold exactly the untrusted constants, each equal to its `.olean`
+     record. Untrusted modules may not redeclare a trusted constant.
+  5. Axioms, the target's type, and (with `--closure`) a structural
+     serialization of every untrusted constant the *statement* depends on are
+     read from the kernel's environment. Callers compare closures to bind a
+     proof to a trusted statement: same definitions, byte-for-byte `Expr`s.
+  6. `--hole NAME` marks a definition whose value is the solver's answer. Its
+     value is left out of the closure and reported, with whether it is a
+     natural-number literal.
 
-Because axioms, type, and direct dependencies are read directly from the kernel
-`Environment` rather than scraping `#print axioms` text logs, this auditor is
-immune to `run_cmd logInfo` spoofing. Passing an optional `<nonce>` prefixes
-the single authoritative JSON line with `OPEN_MATH_KIT_AUDIT <nonce> ` so
-callers can also reject forged stdout lines.
+No candidate code runs in this process: untrusted modules are only read as
+data, and initializers are never enabled.
+Residual risks: a hand-crafted `.olean` could target memory safety of the
+`.olean` loader, and the compile step must not be able to write to trusted
+paths (run it in a separate job or sandbox with the toolchain read-only).
 
-Usage (positional arguments avoid Lean CLI flag interception on Lean 4.16+):
-  lake env lean --run lean/AuditDecl.lean file <Path.lean> <DeclName> [nonce]
-  lake env lean --run lean/AuditDecl.lean module <ModuleName> <DeclName> [nonce]
+Usage:
+  lean --run AuditDecl.lean module <Module> <DeclName>
+       [nonce=N] [path=DIR]... [trusted-path=DIR]... [hole=NAME]... [closure]
+       [require-untrusted]
+`require-untrusted` fails the audit if <Module> itself resolves to a trusted
+path; callers set it for a freshly compiled candidate, so that a trusted module
+with the same name cannot stand in for it.
+(Options are `key=value` tokens because the `lean` executable intercepts
+`--`-prefixed arguments that follow the script.)
 
-Exit codes:
-  0  Target declaration found and audited (JSON emitted to stdout).
-  1  Usage error, elaboration/import error, or declaration not found.
+Exit codes: 0 audited (JSON on stdout); 1 usage, import, replay or lookup error.
 -/
 import Lean
 
 open Lean
+
+set_option linter.deprecated false
 
 private def constKindStr : ConstantInfo → String
   | .thmInfo _ => "theorem"
@@ -36,16 +67,14 @@ private def constKindStr : ConstantInfo → String
   | .recInfo _ => "rec"
   | .quotInfo _ => "quot"
 
-/-- Return used constants from a declaration's value.
-Matches `ConstantInfo` directly because on Lean >= 4.30 `ci.value?` returns
-`none` for theorems. -/
+/-- Constants used by a declaration's value (theorems included). Matches
+`ConstantInfo` directly because on Lean >= 4.30 `ci.value?` is `none` for theorems. -/
 private def valueUsedConstants : ConstantInfo → Array Name
   | .thmInfo t => t.value.getUsedConstants
   | .defnInfo d => d.value.getUsedConstants
   | .opaqueInfo o => o.value.getUsedConstants
   | _ => #[]
 
-/-- Deduplicate and lexicographically sort an array of `Name` strings. -/
 private def sortedUniqueNames (names : Array Name) (exclude? : Option Name := none) : Array String :=
   let strs := names.foldl (init := (#[] : Array String)) fun acc n =>
     match exclude? with
@@ -55,119 +84,396 @@ private def sortedUniqueNames (names : Array Name) (exclude? : Option Name := no
   sorted.foldl (init := (#[] : Array String)) fun acc s =>
     if acc.back? == some s then acc else acc.push s
 
-/-- Collect axioms and pretty-print a declaration's type in the given `Environment`.
-Uses the public `Lean.collectAxioms` API (stable across Lean 4.16–4.36). -/
-private def inspectDecl (env : Environment) (declName : Name) (ci : ConstantInfo) :
-    IO (Array Name × String) := do
-  let coreCtx : Core.Context := {
-    fileName := "<audit>"
-    fileMap := FileMap.ofString ""
-  }
-  let coreState : Core.State := { env := env }
-  let metaAction : Meta.MetaM (Array Name × String) := do
-    let axioms ← Lean.collectAxioms declName
-    let fmt ← PrettyPrinter.ppExpr ci.type
-    return (axioms, fmt.pretty)
-  let (res, _) ← (metaAction.run' {}).toIO coreCtx coreState
-  return res
+/-- Injective text form of a `Name`: its components as a JSON array. (`Name.toString`
+is not injective: it does not escape names containing `✝`, so `«A✝».B` and `«A✝.B»`
+print alike.) -/
+private def nameKey (n : Name) : String :=
+  (Json.arr (n.components.toArray.map fun
+    | .str _ s => Json.str s
+    | .num _ k => toJson k
+    | .anonymous => Json.null)).compress
 
-/-- Load an `Environment` by importing a compiled `.olean` module. -/
-private def loadModuleEnv (modName : Name) : IO Environment := do
-  Lean.initSearchPath (← Lean.findSysroot)
-  Lean.importModules #[{ module := modName }] {}
+private partial def levelKey : Level → String
+  | .zero => "0"
+  | .succ l => s!"(s {levelKey l})"
+  | .max a b => s!"(max {levelKey a} {levelKey b})"
+  | .imax a b => s!"(imax {levelKey a} {levelKey b})"
+  | .param n => s!"(p {nameKey n})"
+  | .mvar _ => "(lmvar)"
 
-/-- Elaborate a `.lean` source file and return its final `Environment`.
-Elaboration messages (including `logInfo` from `run_cmd`) are captured in
-`Command.State.messages` rather than printed to stdout. -/
-private unsafe def loadFileEnv (filePath : String) : IO (Except String Environment) := do
-  let input ← IO.FS.readFile (System.FilePath.mk filePath)
-  Lean.initSearchPath (← Lean.findSysroot)
-  Lean.enableInitializersExecution
-  let inputCtx := Parser.mkInputContext input filePath
-  let (header, parserState, messages) ← Parser.parseHeader inputCtx
-  let (env, messages) ← Elab.processHeader header {} messages inputCtx
-  let cmdState := Elab.Command.mkState env messages {}
-  let s ← Elab.IO.processCommands inputCtx parserState cmdState
-  if s.commandState.messages.hasErrors then
-    let mut errLines : Array String := #[]
-    for msg in s.commandState.messages.toList do
-      if msg.severity == .error then
-        errLines := errLines.push (← msg.toString)
-    return .error (String.intercalate "\n" errLines.toList)
-  return .ok s.commandState.env
+private def binderKey : BinderInfo → String
+  | .default => "d" | .implicit => "i" | .strictImplicit => "s" | .instImplicit => "c"
+
+/-- Injective, deterministic text form of an `Expr`, up to what does not affect
+meaning: binder names (bound variables are de Bruijn indices, and hygienic names
+depend on unrelated earlier code) and `mdata`. Binder kinds are kept. -/
+private partial def exprKey : Expr → String
+  | .bvar i => s!"(b {i})"
+  | .fvar _ => "(fvar)"
+  | .mvar _ => "(mvar)"
+  | .sort l => s!"(S {levelKey l})"
+  | .const n ls => s!"(c {nameKey n} [{" ".intercalate (ls.map levelKey)}])"
+  | .app f a => s!"(a {exprKey f} {exprKey a})"
+  | .lam _ t b bi => s!"(l {binderKey bi} {exprKey t} {exprKey b})"
+  | .forallE _ t b bi => s!"(f {binderKey bi} {exprKey t} {exprKey b})"
+  | .letE _ t v b nd => s!"(let {nd} {exprKey t} {exprKey v} {exprKey b})"
+  | .lit (.natVal k) => s!"(n {k})"
+  | .lit (.strVal x) => s!"(str {(Json.str x).compress})"
+  | .mdata _ e => exprKey e
+  | .proj sn i e => s!"(pr {nameKey sn} {i} {exprKey e})"
+
+private def exprText (e : Expr) : String := exprKey e
+
+/-- Transitive axioms of `root`, following the same edges as Lean's `collectAxioms`:
+types and values of definitions, theorems and opaques; types of constructors and
+recursors; an inductive type's type and its constructors. -/
+private partial def collectAxiomsIn (lookup : Name → Option ConstantInfo) (root : Name) :
+    Array Name := Id.run do
+  let mut seen : NameSet := {}
+  let mut todo : Array Name := #[root]
+  let mut axioms : Array Name := #[]
+  while !todo.isEmpty do
+    let some n := todo.back? | break
+    todo := todo.pop
+    if seen.contains n then continue
+    seen := seen.insert n
+    match lookup n with
+    | none => pure ()
+    | some ci =>
+      if let .axiomInfo _ := ci then axioms := axioms.push n
+      todo := todo ++ ci.type.getUsedConstants ++ valueUsedConstants ci
+      if let .inductInfo iv := ci then todo := todo ++ iv.ctors.toArray
+  return axioms
+
+/-- `some n` iff `e` is a closed natural-number literal: `n`, or `@OfNat.ofNat Nat n (instOfNatNat n)`. -/
+private def natLiteral? (e : Expr) : Option Nat :=
+  match e.consumeMData with
+  | .lit (.natVal n) => some n
+  | e =>
+    match e.getAppFn, e.getAppArgs with
+    | .const ``OfNat.ofNat [.zero], #[.const ``Nat [], .lit (.natVal n), inst] =>
+      match inst.consumeMData with
+      | .app (.const ``instOfNatNat []) (.lit (.natVal m)) => if n == m then some n else none
+      | _ => none
+    | _, _ => none
+
+private def levelsJson (ps : List Name) : Json :=
+  Json.arr (ps.toArray.map fun p => Json.str (nameKey p))
+
+private def namesJson (ns : List Name) : Json :=
+  Json.arr (ns.toArray.map fun n => Json.str (nameKey n))
+
+/-- Structural description of one constant for statement-closure comparison.
+Theorems contribute only their type (proof irrelevance); a hole contributes
+its type but not its value. -/
+private def closureEntry (ci : ConstantInfo) (isHole : Bool) : Json :=
+  let base : List (String × Json) := [
+    ("name_key", Json.str (nameKey ci.name)),
+    ("kind", Json.str (constKindStr ci)),
+    ("levels", levelsJson ci.levelParams),
+    ("type", Json.str (exprText ci.type))
+  ]
+  let extra : List (String × Json) := match ci with
+    | .defnInfo d =>
+      [("value", if isHole then Json.null else Json.str (exprText d.value)),
+       ("safety", Json.str (toString (repr d.safety)))]
+    | .opaqueInfo o => [("value", Json.str (exprText o.value)), ("unsafe", Json.bool o.isUnsafe)]
+    | .axiomInfo a => [("unsafe", Json.bool a.isUnsafe)]
+    | .inductInfo i =>
+      [("numParams", toJson i.numParams), ("numIndices", toJson i.numIndices),
+       ("all", namesJson i.all), ("ctors", namesJson i.ctors),
+       ("isRec", Json.bool i.isRec), ("unsafe", Json.bool i.isUnsafe),
+       ("isReflexive", Json.bool i.isReflexive)]
+    | .ctorInfo c =>
+      [("induct", Json.str (nameKey c.induct)), ("cidx", toJson c.cidx),
+       ("numParams", toJson c.numParams), ("numFields", toJson c.numFields),
+       ("unsafe", Json.bool c.isUnsafe)]
+    | .recInfo r =>
+      [("numParams", toJson r.numParams), ("numIndices", toJson r.numIndices),
+       ("numMotives", toJson r.numMotives), ("numMinors", toJson r.numMinors),
+       ("k", Json.bool r.k), ("unsafe", Json.bool r.isUnsafe)]
+    | .thmInfo _ => []
+    | .quotInfo _ => []
+  Json.mkObj (base ++ extra)
+
+/-- Constants whose meaning the statement depends on: what `ConstantInfo`
+edges a reader of the statement must follow. -/
+private def statementEdges (ci : ConstantInfo) (isHole : Bool) : Array Name :=
+  let fromType := ci.type.getUsedConstants
+  match ci with
+  | .defnInfo d => if isHole then fromType else fromType ++ d.value.getUsedConstants
+  | .opaqueInfo o => fromType ++ o.value.getUsedConstants
+  | .inductInfo i => fromType ++ i.ctors.toArray ++ i.all.toArray
+  | .ctorInfo c => fromType.push c.induct
+  | _ => fromType
+
+/-- The untrusted constants reachable from `root`'s type, each with its
+structural entry, sorted by name. Trusted constants are leaves. -/
+private partial def statementClosure (lookup : Name → Option ConstantInfo) (untrusted : NameSet)
+    (holes : NameSet) (root : ConstantInfo) : Array (String × Json) := Id.run do
+  let mut seen : NameSet := {}
+  let mut todo : Array Name := root.type.getUsedConstants
+  let mut out : Array (String × Json) := #[]
+  while !todo.isEmpty do
+    let some n := todo.back? | break
+    todo := todo.pop
+    if seen.contains n || !untrusted.contains n then continue
+    seen := seen.insert n
+    match lookup n with
+    | none => out := out.push (n.toString, Json.mkObj [("kind", Json.str "missing")])
+    | some ci =>
+      let isHole := holes.contains n
+      out := out.push (n.toString, closureEntry ci isHole)
+      todo := todo ++ statementEdges ci isHole
+  return out.qsort (fun a b => a.1 < b.1)
+
+private def isUnder (path : String) (pref : String) : Bool :=
+  path == pref || path.startsWith (pref ++ "/")
 
 private structure CliConfig where
-  mode : String      -- "file" or "module"
-  target : String    -- file path or module name
+  module : String
   declName : String
   nonce? : Option String := none
+  paths : Array String := #[]
+  trustedPaths : Array String := #[]
+  holes : Array String := #[]
+  closure : Bool := false
+  requireUntrusted : Bool := false
+
+private def optValue? (key tok : String) : Option String :=
+  let pre := key ++ "="
+  if tok.startsWith pre && tok.length > pre.length then some (toString (tok.drop pre.length)) else none
+
+private partial def parseFlags (cfg : CliConfig) : List String → Except String CliConfig
+  | [] => .ok cfg
+  | "closure" :: rest => parseFlags { cfg with closure := true } rest
+  | "require-untrusted" :: rest => parseFlags { cfg with requireUntrusted := true } rest
+  | tok :: rest =>
+    if let some v := optValue? "nonce" tok then parseFlags { cfg with nonce? := some v } rest
+    else if let some v := optValue? "path" tok then parseFlags { cfg with paths := cfg.paths.push v } rest
+    else if let some v := optValue? "trusted-path" tok then
+      parseFlags { cfg with trustedPaths := cfg.trustedPaths.push v } rest
+    else if let some v := optValue? "hole" tok then parseFlags { cfg with holes := cfg.holes.push v } rest
+    else .error s!"unknown option: {tok}"
+
+private def usage : String :=
+  "usage: lean --run AuditDecl.lean module <Module> <DeclName> [nonce=N] " ++
+  "[path=DIR]... [trusted-path=DIR]... [hole=NAME]... [closure] [require-untrusted]\n" ++
+  "(in-process `file` mode was removed: compile the candidate with `lean -o` in a separate " ++
+  "process, then audit the module; open-math-kit audit-decl does both)"
 
 private def parseArgs : List String → Except String CliConfig
-  | ["file", path, decl] =>
-    .ok { mode := "file", target := path, declName := decl, nonce? := none }
-  | ["file", path, decl, nonce] =>
-    .ok { mode := "file", target := path, declName := decl, nonce? := some nonce }
-  | ["module", mod, decl] =>
-    .ok { mode := "module", target := mod, declName := decl, nonce? := none }
-  | ["module", mod, decl, nonce] =>
-    .ok { mode := "module", target := mod, declName := decl, nonce? := some nonce }
-  | [path, decl] =>
-    .ok { mode := "file", target := path, declName := decl, nonce? := none }
-  | [path, decl, nonce] =>
-    .ok { mode := "file", target := path, declName := decl, nonce? := some nonce }
-  | _ =>
-    .error "usage: lean --run AuditDecl.lean (file <File.lean> | module <Module>) <DeclName> [nonce]"
+  | "module" :: mod :: decl :: rest => parseFlags { module := mod, declName := decl } rest
+  | _ => .error usage
 
-unsafe def main (args : List String) : IO UInt32 := do
+/-- Whether the kernel's copy `k` of a constant is the record `c` the `.olean` gave.
+Field by field: `ConstantInfo` has no `BEq` instance before Lean 4.36, nor do
+`InductiveVal` and `QuotVal` on 4.16. Quotients never reach here (rejected earlier). -/
+private def sameConstant : ConstantInfo → ConstantInfo → Bool
+  | .defnInfo a, .defnInfo b => a == b
+  | .thmInfo a, .thmInfo b => a == b
+  | .axiomInfo a, .axiomInfo b => a == b
+  | .opaqueInfo a, .opaqueInfo b => a == b
+  | .ctorInfo a, .ctorInfo b => a == b
+  | .recInfo a, .recInfo b => a == b
+  | .inductInfo a, .inductInfo b =>
+    a.toConstantVal == b.toConstantVal && a.numParams == b.numParams &&
+    a.numIndices == b.numIndices && a.all == b.all && a.ctors == b.ctors &&
+    a.numNested == b.numNested && a.isRec == b.isRec && a.isUnsafe == b.isUnsafe &&
+    a.isReflexive == b.isReflexive
+  | _, _ => false
+
+/-- Names in the second stage of a constant map: those added after import. -/
+private def addedNames (m : ConstMap) : NameSet :=
+  m.foldStage2 (fun acc n _ => acc.insert n) {}
+
+private def fail (msg : String) : IO UInt32 := do
+  IO.eprintln msg
+  return 1
+
+def main (args : List String) : IO UInt32 := do
   let cfg ← match parseArgs args with
     | .ok c => pure c
-    | .error err =>
-      IO.eprintln err
-      return (1 : UInt32)
+    | .error err => return (← fail err)
 
-  let env ← match cfg.mode with
-    | "module" =>
-      try
-        loadModuleEnv cfg.target.toName
-      catch e =>
-        IO.eprintln s!"failed to import module '{cfg.target}': {e}"
-        return (1 : UInt32)
-    | _ =>
-      match ← loadFileEnv cfg.target with
-      | .ok e => pure e
-      | .error err =>
-        IO.eprintln s!"elaboration failed:\n{err}"
-        return (1 : UInt32)
+  -- Search path: toolchain first (cannot be shadowed), then trusted, then untrusted dirs.
+  -- The trusted toolchain is the one running this script (`<sysroot>/bin/lean`), not
+  -- whichever `lean` comes first on PATH: their .olean formats must match.
+  let some sysroot := (← IO.appDir).parent
+    | return (← fail "cannot determine the Lean toolchain directory")
+  let sysLib ← IO.FS.realPath (sysroot / "lib" / "lean")
+  Lean.initSearchPath sysroot
+  let envPath := (← Lean.searchPathRef.get).filter (· != sysroot / "lib" / "lean")
+  let mut trustedPrefixes : Array String := #[sysLib.toString]
+  for p in cfg.trustedPaths do
+    try trustedPrefixes := trustedPrefixes.push (← IO.FS.realPath p).toString
+    catch _ => return (← fail s!"trusted path does not exist: {p}")
+  let sp : List System.FilePath :=
+    [sysLib] ++ cfg.trustedPaths.toList.map System.FilePath.mk ++
+    cfg.paths.toList.map System.FilePath.mk ++ envPath
+  Lean.searchPathRef.set sp
+
+  let modName := cfg.module.toName
+  let isTrustedFile (olean : System.FilePath) : Bool :=
+    trustedPrefixes.any (isUnder olean.toString ·)
+
+  -- 1-2. Walk the import graph. Untrusted modules are read as data only.
+  let mut trustedMods : Array Name := #[]
+  let mut untrustedMods : Array (Name × ModuleData) := #[]
+  let mut visited : NameSet := {}
+  let mut todo : Array Name := #[modName]
+  while !todo.isEmpty do
+    let some m := todo.back? | break
+    todo := todo.pop
+    if visited.contains m then continue
+    visited := visited.insert m
+    let olean ← try IO.FS.realPath (← findOLean m)
+      catch e => return (← fail s!"cannot find the .olean of module '{m}': {e}")
+    if isTrustedFile olean then
+      trustedMods := trustedMods.push m
+      continue
+    for ext in [".server", ".private"] do
+      if ← System.FilePath.pathExists ⟨olean.toString ++ ext⟩ then
+        return (← fail s!"module '{m}' is a module-system (`module`) file; untrusted modules must be ordinary Lean files")
+    let (md, _region) ← try readModuleData olean
+      catch e => return (← fail s!"cannot read the .olean of module '{m}': {e}")
+    untrustedMods := untrustedMods.push (m, md)
+    todo := todo ++ md.imports.map (·.module)
+
+  if cfg.requireUntrusted && trustedMods.contains modName then
+    return (← fail s!"module '{cfg.module}' resolves to a trusted path, not to the compiled candidate")
+
+  -- A candidate must import `Init` from the toolchain. Otherwise a `prelude` file can
+  -- declare its own constants under core names such as `propext` or `Eq`.
+  if !untrustedMods.isEmpty && !trustedMods.contains `Init then
+    return (← fail "candidate does not import the toolchain's Init (prelude files are not accepted)")
+
+  -- 3. The trusted base: trusted modules only, each loaded from a trusted path.
+  let base ← try importModules (trustedMods.map fun m => { module := m }) {}
+    catch e => return (← fail s!"failed to import trusted base modules: {e}")
+  for m in base.header.moduleNames do
+    let olean ← IO.FS.realPath (← findOLean m)
+    if !isTrustedFile olean then
+      return (← fail s!"trusted base module '{m}' was loaded from an untrusted path: {olean}")
+
+  -- 4. Collect untrusted constants, checking the tables are what Lean would write.
+  let mut newConstants : Std.HashMap Name ConstantInfo := {}
+  for (m, md) in untrustedMods do
+    if md.constNames.size != md.constants.size then
+      return (← fail s!"malformed .olean for module '{m}': constant table sizes differ")
+    for n in md.constNames, ci in md.constants do
+      if ci.name != n then
+        return (← fail s!"malformed .olean for module '{m}': entry '{n}' holds constant '{ci.name}'")
+      if newConstants.contains n then
+        return (← fail s!"constant '{n}' is declared by more than one untrusted module")
+      if base.contains n then
+        return (← fail s!"untrusted module '{m}' redeclares '{n}', which the trusted environment already has")
+      if let .quotInfo _ := ci then
+        return (← fail s!"untrusted module '{m}' declares quotient primitive '{n}'")
+      newConstants := newConstants.insert n ci
+
+  -- Replay builds each inductive block from the entries its `all` and `ctors` lists name,
+  -- so those lists must describe one consistent block, as Lean itself writes them.
+  for (n, ci) in newConstants.toList do
+    match ci with
+    | .inductInfo iv =>
+      if !iv.all.contains n then
+        return (← fail s!"inductive '{n}' is missing from its own mutual block")
+      for m in iv.all do
+        match newConstants[m]? with
+        | some (.inductInfo jv) =>
+          if jv.all != iv.all then
+            return (← fail s!"inductives '{n}' and '{m}' disagree about their mutual block")
+        | _ => return (← fail s!"inductive '{n}' lists '{m}' in its mutual block, which is not an inductive declared with it")
+      for c in iv.ctors do
+        match newConstants[c]? with
+        | some (.ctorInfo cv) =>
+          if cv.induct != n then
+            return (← fail s!"constructor '{c}' of '{n}' names a different inductive")
+        | _ => return (← fail s!"inductive '{n}' lists '{c}' as a constructor, which is not one")
+    | .ctorInfo cv =>
+      match newConstants[cv.induct]? with
+      | some (.inductInfo iv) =>
+        if !iv.ctors.contains n then
+          return (← fail s!"constructor '{n}' is not listed by its inductive '{cv.induct}'")
+      | _ => return (← fail s!"constructor '{n}' belongs to '{cv.induct}', which is not an untrusted inductive")
+    | _ => pure ()
+
+  let kernelEnv ← try Lean.Environment.replay newConstants base
+    catch e => return (← fail s!"kernel replay rejected the candidate: {e}")
+
+  -- The kernel's environment must hold exactly the safe untrusted constants (replay skips
+  -- unsafe and partial ones), each identical to its `.olean` record. Lookups use
+  -- `constants.find?'`, which sees replayed constants on every supported toolchain.
+  let mut untrustedNames : NameSet := {}
+  for (n, c) in newConstants.toList do
+    if c.isUnsafe || c.isPartial then continue
+    untrustedNames := untrustedNames.insert n
+    match kernelEnv.constants.find?' n with
+    | some k =>
+      if !sameConstant c k then
+        return (← fail s!"constant '{n}' differs from what the kernel accepted")
+    | none => return (← fail s!"constant '{n}' was not added by kernel replay")
+  let baseAdded := addedNames base.constants
+  for n in (addedNames kernelEnv.constants).toList do
+    if !baseAdded.contains n && !untrustedNames.contains n then
+      return (← fail s!"kernel replay added '{n}', which no untrusted module declares")
+
+  let lookup : Name → Option ConstantInfo := fun n => kernelEnv.constants.find?' n
 
   let declName := cfg.declName.toName
-  let some ci := env.find? declName
-    | do
-      IO.eprintln s!"declaration not found: {cfg.declName}"
-      return (1 : UInt32)
+  let some ci := lookup declName
+    | return (← fail s!"declaration not found after kernel replay: {cfg.declName}")
 
-  -- Collect transitive axioms and pretty-printed type straight from the kernel Environment.
-  let (rawAxioms, typeStr) ← inspectDecl env declName ci
+  let rawAxioms := collectAxiomsIn lookup declName
   let axioms := sortedUniqueNames rawAxioms
-
-  -- Direct dependencies from both type and proof/value terms.
+  let candidateAxioms := sortedUniqueNames (rawAxioms.filter untrustedNames.contains)
   let rawDeps := ci.type.getUsedConstants ++ valueUsedConstants ci
   let directDeps := sortedUniqueNames rawDeps (exclude? := some declName)
+  let containsSorry := rawAxioms.contains ``sorryAx || ci.type.hasSorry
 
-  let containsSorry :=
-    rawAxioms.contains ``sorryAx ||
-    rawDeps.contains ``sorryAx ||
-    ci.type.hasSorry
+  -- Display only. The environment has only trusted extensions (untrusted modules were
+  -- read as data), so only toolchain delaborators run. Statement identity is decided
+  -- by `type_repr` and the closure.
+  let typeStr ← try
+      let coreCtx : Core.Context := { fileName := "<audit>", fileMap := FileMap.ofString "" }
+      let (fmt, _) ← ((PrettyPrinter.ppExpr ci.type).run' {}).toIO coreCtx { env := kernelEnv }
+      pure fmt.pretty
+    catch _ => pure (exprText ci.type)
 
-  let obj := Json.mkObj [
+  let holeNames := cfg.holes.foldl (fun s h => s.insert h.toName) ({} : NameSet)
+  let holesJson := cfg.holes.map fun h =>
+    match lookup h.toName with
+    | some (.defnInfo d) =>
+      match natLiteral? d.value with
+      | some n => Json.mkObj [("name", Json.str h), ("kind", Json.str "def"),
+                              ("literal", Json.bool true), ("value", Json.str (toString n))]
+      | none => Json.mkObj [("name", Json.str h), ("kind", Json.str "def"),
+                            ("literal", Json.bool false), ("value", Json.null)]
+    | some other => Json.mkObj [("name", Json.str h), ("kind", Json.str (constKindStr other)),
+                                ("literal", Json.bool false), ("value", Json.null)]
+    | none => Json.mkObj [("name", Json.str h), ("kind", Json.str "missing"),
+                          ("literal", Json.bool false), ("value", Json.null)]
+
+  let mut fields : List (String × Json) := [
     ("name", Json.str declName.toString),
     ("kind", Json.str (constKindStr ci)),
     ("type", Json.str typeStr),
+    ("type_repr", Json.str s!"{(levelsJson ci.levelParams).compress} {exprText ci.type}"),
     ("axioms", Json.arr (axioms.map Json.str)),
+    ("candidate_axioms", Json.arr (candidateAxioms.map Json.str)),
     ("direct_deps", Json.arr (directDeps.map Json.str)),
-    ("contains_sorry", Json.bool containsSorry)
+    ("contains_sorry", Json.bool containsSorry),
+    ("replayed", toJson newConstants.size),
+    ("holes", Json.arr holesJson)
   ]
+  if cfg.closure then
+    let cl := statementClosure lookup untrustedNames holeNames ci
+    fields := fields ++ [("closure", Json.arr (cl.map fun (n, e) =>
+      Json.mkObj [("name", Json.str n), ("entry", e)]))]
 
+  let obj := Json.mkObj fields
   match cfg.nonce? with
   | some tok => IO.println s!"OPEN_MATH_KIT_AUDIT {tok} {obj.compress}"
   | none => IO.println obj.compress
-  return (0 : UInt32)
+  return 0

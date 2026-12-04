@@ -46,7 +46,7 @@ This catches forbidden tokens (`sorry`, `admit`, `axiom`, `native_decide`, `unsa
 
 - **Never use `xargs` without `-0` or shell string interpolation** to run Lean over file lists; apostrophes or spaces in filenames crash `xargs` and can cause silent partial passes. Use `open_math_kit.verify_lean_batch(...)` with Python `subprocess.run` argument lists and relative-path keys.
 - **Fail closed**: never return exit code `0` if any file errors, times out, or produces a missing verification row.
-- **Untrusted PRs**: static scanning and `#print axioms` are not enough if an untrusted PR can register custom elaborators or supply prebuilt artifacts. Replay compiled `.olean` files directly through the kernel with:
+- **Untrusted PRs**: static scanning and `#print axioms` are not enough. Any process that elaborated the candidate can print forged output or add declarations without kernel checking. Check a proof against its trusted statement with `open-math-kit check-proof --statement Statement.lean --proof Proof.lean --decl <theorem> [--hole answer]`, which compiles and audits in separate processes, kernel-replays the candidate, and compares the statement `Expr` for `Expr`. Run the compile step where it cannot write to the toolchain. Or replay compiled `.olean` files through the kernel with:
   ```bash
   lake exe lean4checker --fresh <ModuleName>
   ```
