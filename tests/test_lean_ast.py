@@ -359,3 +359,44 @@ def test_audit_process_aborts_on_panic(tmp_path: Path) -> None:
     assert audit_calls[0]["env"]["LEAN_ABORT_ON_PANIC"] == "1"
     # A compiled candidate must not be replaced by a trusted module of the same name.
     assert "require-untrusted" in audit_calls[0]["argv"]
+
+
+def test_lake_mode_fixes_the_environment_before_any_candidate_code_runs(tmp_path: Path) -> None:
+    # `lake env` elaborates the workspace lakefile, which the candidate's compile step
+    # could rewrite. So lake may run only once, before the compile, and both later
+    # processes must run the toolchain's `lean` directly with the captured environment.
+    target_file = tmp_path / "Ok.lean"
+    target_file.write_text("theorem ok : True := trivial\n", encoding="utf-8")
+    toolchain_lean = tmp_path / "toolchain" / "bin" / "lean"
+    dumped = {"PATH": "/usr/bin", "LEAN": str(toolchain_lean), "LEAN_PATH": "/proj/.lake/build/lib/lean"}
+    calls: list[dict] = []
+
+    def fake_runner(argv, **kwargs):
+        calls.append({"argv": list(argv), **kwargs})
+        if argv[:2] == ["lake", "env"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(dumped) + "\n", "")
+        if "-o" in argv:
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 1, "", "stop here")
+
+    audit_declaration(target_file, "ok", project_root=tmp_path, lake_bin="lake", runner=fake_runner)
+    assert calls[0]["argv"][:2] == ["lake", "env"], calls[0]
+    later = calls[1:]
+    assert later and all("lake" not in c["argv"] for c in later), [c["argv"] for c in later]
+    compile_call = next(c for c in later if "-o" in c["argv"])
+    audit_call = next(c for c in later if "--run" in c["argv"])
+    assert compile_call["argv"][0] == audit_call["argv"][0] == str(toolchain_lean)
+    assert compile_call["env"]["LEAN_PATH"] == audit_call["env"]["LEAN_PATH"] == dumped["LEAN_PATH"]
+
+
+def test_lake_mode_fails_closed_when_lake_env_fails(tmp_path: Path) -> None:
+    target_file = tmp_path / "Ok.lean"
+    target_file.write_text("theorem ok : True := trivial\n", encoding="utf-8")
+
+    def fake_runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 1, "", "error: no lakefile")
+
+    res = audit_declaration(target_file, "ok", project_root=tmp_path, lake_bin="lake", runner=fake_runner)
+    assert not res.ok
+    assert "lake env" in res.reason, res.reason

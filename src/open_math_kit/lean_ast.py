@@ -36,6 +36,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -406,12 +407,13 @@ def build_audit_decl_cmd(
     closure: bool = False,
     require_untrusted: bool = False,
     audit_script: Path | None = None,
-    lake_bin: str | None = None,
     lean_bin: str | None = None,
-    use_lake_env: bool = True,
 ) -> list[str]:
     """Build the argv that audits an already-compiled module with ``AuditDecl.lean``.
 
+    The command runs ``lean`` directly, never ``lake env``: lake elaborates the
+    workspace's lakefile, which a candidate's compile step could have rewritten.
+    Use :func:`resolve_lean_environment` (before compiling) for the environment.
     Options are passed as ``key=value`` tokens because the ``lean`` executable
     intercepts ``--``-prefixed arguments that follow the script.
     """
@@ -421,11 +423,8 @@ def build_audit_decl_cmd(
         raise ValueError("decl_name must be non-empty")
 
     script = Path(audit_script) if audit_script is not None else default_audit_script()
-    lake_exe = lake_bin or os.environ.get("OPEN_MATH_KIT_LAKE", "lake")
     lean_exe = lean_bin or os.environ.get("OPEN_MATH_KIT_LEAN", "lean")
-
-    prefix = [lake_exe, "env", lean_exe] if use_lake_env else [lean_exe]
-    cmd = [*prefix, "--run", str(script), "module", str(module), decl_name]
+    cmd = [lean_exe, "--run", str(script), "module", str(module), decl_name]
     if nonce is not None:
         cmd.append(f"nonce={nonce}")
     cmd += [f"path={p}" for p in search_paths]
@@ -436,19 +435,6 @@ def build_audit_decl_cmd(
     if require_untrusted:
         cmd.append("require-untrusted")
     return cmd
-
-
-@dataclass(frozen=True)
-class CompileResult:
-    """Outcome of compiling an untrusted Lean file into an ``.olean``."""
-
-    ok: bool
-    module: str
-    build_dir: Path
-    reason: str = "ok"
-    returncode: int = 0
-    stdout: str = ""
-    stderr: str = ""
 
 
 def run_in_process_group(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -486,6 +472,87 @@ def _kill_group(pgid: int) -> None:
         pass
 
 
+class LeanEnvironmentError(RuntimeError):
+    """The Lean executable or its environment could not be determined."""
+
+
+@dataclass(frozen=True)
+class LeanEnvironment:
+    """The ``lean`` executable and process environment for compiling and auditing."""
+
+    lean: str
+    env: Mapping[str, str]
+
+
+_ENV_DUMP = "import json, os; print(json.dumps(dict(os.environ)))"
+
+
+def resolve_lean_environment(
+    *,
+    project_root: Path | None = None,
+    lake_bin: str | None = None,
+    lean_bin: str | None = None,
+    use_lake_env: bool = True,
+    env: Mapping[str, str] | None = None,
+    timeout_sec: float = 120.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_in_process_group,
+) -> LeanEnvironment:
+    """Fix the ``lean`` executable and environment before any candidate code runs.
+
+    With ``use_lake_env``, ``lake env`` is run once in ``project_root`` to capture
+    the project's environment (``LEAN_PATH``, and ``LEAN``, the toolchain's own
+    binary). Every later step runs that ``lean`` directly. Running ``lake`` after
+    the compile step would elaborate a lakefile the candidate could have rewritten.
+    """
+    run_env: dict[str, str] = dict(env) if env is not None else dict(os.environ)
+    if use_lake_env:
+        lake_exe = lake_bin or os.environ.get("OPEN_MATH_KIT_LAKE", "lake")
+        cmd = [lake_exe, "env", sys.executable, "-I", "-c", _ENV_DUMP]
+        try:
+            proc = runner(
+                cmd,
+                cwd=str(project_root) if project_root is not None else None,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise LeanEnvironmentError(f"`lake env` failed: {exc}") from exc
+        lines = proc.stdout.strip().splitlines()
+        try:
+            dumped = json.loads(lines[-1]) if proc.returncode == 0 and lines else None
+        except json.JSONDecodeError:
+            dumped = None
+        if not isinstance(dumped, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in dumped.items()
+        ):
+            detail = (proc.stderr or proc.stdout).strip()[:300]
+            raise LeanEnvironmentError(f"`lake env` did not report an environment: {detail}")
+        run_env = dumped
+    name = lean_bin or run_env.get("LEAN") or os.environ.get("OPEN_MATH_KIT_LEAN", "lean")
+    found = shutil.which(name, path=run_env.get("PATH")) or shutil.which(name)
+    if found is None and Path(name).is_absolute():
+        found = name
+    if found is None:
+        raise LeanEnvironmentError(f"cannot find the Lean executable {name!r}")
+    return LeanEnvironment(str(Path(found).absolute()), run_env)
+
+
+@dataclass(frozen=True)
+class CompileResult:
+    """Outcome of compiling an untrusted Lean file into an ``.olean``."""
+
+    ok: bool
+    module: str
+    build_dir: Path
+    reason: str = "ok"
+    returncode: int = 0
+    stdout: str = ""
+    stderr: str = ""
+
+
 def compile_lean_module(
     source: str | Path,
     workdir: Path,
@@ -498,12 +565,14 @@ def compile_lean_module(
     timeout_sec: float = 600.0,
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = run_in_process_group,
+    lean_env: LeanEnvironment | None = None,
 ) -> CompileResult:
     """Compile ``source`` to ``workdir/build/<module_name>.olean`` in its own process.
 
     This step runs the candidate's elaboration-time code. Nothing it prints is
     trusted; only the ``.olean`` it leaves behind is passed on, as data, to the
-    kernel-replaying audit.
+    kernel-replaying audit. Pass ``lean_env`` (from :func:`resolve_lean_environment`)
+    to reuse an environment fixed earlier; otherwise it is resolved here.
     """
     src_dir = workdir / "src"
     build_dir = workdir / "build"
@@ -513,23 +582,25 @@ def compile_lean_module(
     shutil.copyfile(source, src_file)
     olean = build_dir / f"{module_name}.olean"
 
-    lake_exe = lake_bin or os.environ.get("OPEN_MATH_KIT_LAKE", "lake")
-    lean_exe = lean_bin or os.environ.get("OPEN_MATH_KIT_LEAN", "lean")
-    if use_lake_env:
-        cmd = [lake_exe, "env", lean_exe, "-o", str(olean), str(src_file)]
-        cwd = str(project_root) if project_root is not None else None
-    else:
-        cmd = [lean_exe, "-o", str(olean), src_file.name]
-        cwd = str(src_dir)
-
     def failed(reason: str, rc: int, out: str = "", err: str = "") -> CompileResult:
         return CompileResult(False, module_name, build_dir, reason, rc, out, err)
+
+    if lean_env is None:
+        try:
+            lean_env = resolve_lean_environment(
+                project_root=project_root, lake_bin=lake_bin, lean_bin=lean_bin,
+                use_lake_env=use_lake_env, env=env, runner=runner,
+            )
+        except LeanEnvironmentError as exc:
+            return failed(str(exc), 127)
+    cmd = [lean_env.lean, "-o", str(olean), src_file.name]
+    cwd = str(src_dir)
 
     try:
         proc = runner(
             cmd,
             cwd=cwd,
-            env=dict(env) if env is not None else None,
+            env=dict(lean_env.env),
             capture_output=True,
             text=True,
             timeout=timeout_sec,
@@ -606,19 +677,24 @@ def audit_declaration(
     run_nonce = nonce if nonce is not None else secrets.token_hex(16)
     t0 = time.monotonic()
 
+    # Fixed before the candidate runs; no later step may run `lake`.
+    try:
+        lean_env = resolve_lean_environment(
+            project_root=project_root, lake_bin=lake_bin, lean_bin=lean_bin,
+            use_lake_env=use_lake_env, env=env, runner=runner,
+        )
+    except LeanEnvironmentError as exc:
+        return _failed_result(str(exc), allowed_set, 127, time.monotonic() - t0)
+
     with tempfile.TemporaryDirectory(prefix="omk-audit-") as tmp:
         if mode == "file":
             comp = compile_lean_module(
                 target,
                 Path(tmp),
                 module_name=module_name,
-                project_root=project_root,
-                lake_bin=lake_bin,
-                lean_bin=lean_bin,
-                use_lake_env=use_lake_env,
                 timeout_sec=timeout_sec,
-                env=env,
                 runner=runner,
+                lean_env=lean_env,
             )
             if not comp.ok:
                 return _failed_result(
@@ -640,16 +716,15 @@ def audit_declaration(
             closure=closure,
             require_untrusted=(mode == "file"),
             audit_script=audit_script,
-            lake_bin=lake_bin,
-            lean_bin=lean_bin,
-            use_lake_env=use_lake_env,
+            lean_bin=lean_env.lean,
         )
         # A Lean panic continues with a default value; the auditor must stop instead.
-        audit_env = {**(env if env is not None else os.environ), "LEAN_ABORT_ON_PANIC": "1"}
+        audit_env = {**lean_env.env, "LEAN_ABORT_ON_PANIC": "1"}
+        audit_cwd = tmp if mode == "file" else (str(project_root) if project_root is not None else None)
         try:
             proc = runner(
                 cmd,
-                cwd=str(project_root) if project_root is not None else None,
+                cwd=audit_cwd,
                 env=audit_env,
                 capture_output=True,
                 text=True,

@@ -239,8 +239,10 @@ def test_module_audit_command_passes_options_as_flags() -> None:
         trusted_paths=("/opt/mathlib",),
         holes=("answer",),
         closure=True,
-        use_lake_env=False,
+        lean_bin="lean",
     )
+    # The audit never runs `lake`, which would elaborate a possibly rewritten lakefile.
+    assert "lake" not in cmd and cmd[0] == "lean"
     # `lean` intercepts `--`-prefixed arguments after the script, so options are key=value tokens.
     assert cmd[cmd.index("module") + 1 : cmd.index("module") + 3] == ["Candidate", "exact_max"]
     assert "nonce=abc123" in cmd

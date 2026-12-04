@@ -158,6 +158,10 @@ elaborated the candidate, including `#print axioms` output, is not evidence**.
 
 What `audit-decl` and `check-proof` check:
 
+- The Lean environment is fixed before any candidate code runs: in a Lake
+  project, `lake env` runs once, up front, to capture `LEAN_PATH` and the
+  toolchain's `lean`. Nothing afterwards runs `lake`, which would elaborate a
+  lakefile the candidate could have rewritten.
 - The candidate is compiled with `lean -o` in its own process group, which is
   killed afterwards. Nothing it prints is used. The audit process reads
   untrusted `.olean` files with `readModuleData`, as data: it never loads their
