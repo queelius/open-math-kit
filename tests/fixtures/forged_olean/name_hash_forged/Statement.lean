@@ -1,0 +1,1 @@
+theorem thm : True := sorry

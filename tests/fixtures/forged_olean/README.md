@@ -14,5 +14,13 @@ what an untrusted candidate can always do. Against the matching `Statement.lean`
   empty inductive family and the "proof" goes through.
 - `redeclares_trusted`: the `.olean` adds a copy of the toolchain theorem
   `Nat.add_comm` whose proof is `sorry`.
+- `cached_data_hides_fvar`: the "proof" applies `fun h : False => h.elim` to the
+  free variable `_kernel_fresh.0`, which is the name the kernel itself gives `h`
+  while checking the function, and clears the cached "has free variables" bit of
+  the nodes that contain it. The kernel skips its free-variable check, resolves
+  the variable to `h : False`, and accepts `2 + 2 = 5`.
+- `name_hash_forged`, `level_data_forged`: an otherwise honest `.olean` with one
+  cached name hash, or one universe level's cached data, changed. These are
+  rejected by the cached-data check before anything uses the hash.
 
-Found by an independent (AI) review of open-math-kit 0.2.0 before release.
+Found by independent (AI) review of open-math-kit 0.2.0 before release.

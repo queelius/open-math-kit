@@ -219,6 +219,8 @@ def test_audit_declaration_compiles_and_audits_in_separate_processes(tmp_path: P
 
     def fake_runner(argv, **kwargs):
         assert isinstance(argv, list)
+        if argv[1:] == ["--print-prefix"]:  # toolchain lookup, before the candidate runs
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
         calls.append(list(argv))
         if "-o" in argv:  # compile step: runs candidate code, must not see the nonce
             Path(argv[argv.index("-o") + 1]).write_bytes(b"olean")
@@ -368,7 +370,13 @@ def test_lake_mode_fixes_the_environment_before_any_candidate_code_runs(tmp_path
     target_file = tmp_path / "Ok.lean"
     target_file.write_text("theorem ok : True := trivial\n", encoding="utf-8")
     toolchain_lean = tmp_path / "toolchain" / "bin" / "lean"
-    dumped = {"PATH": "/usr/bin", "LEAN": str(toolchain_lean), "LEAN_PATH": "/proj/.lake/build/lib/lean"}
+    dumped = {
+        "PATH": "/proj/.lake/build/bin:/usr/bin",
+        "LEAN": str(toolchain_lean),
+        "LEAN_PATH": "/proj/.lake/build/lib/lean:/tc/lib/lean",
+        "LD_LIBRARY_PATH": "/tc/lib:/proj/.lake/build/lib:",
+        "HOME": "/home/u",
+    }
     calls: list[dict] = []
 
     def fake_runner(argv, **kwargs):
@@ -387,7 +395,18 @@ def test_lake_mode_fixes_the_environment_before_any_candidate_code_runs(tmp_path
     compile_call = next(c for c in later if "-o" in c["argv"])
     audit_call = next(c for c in later if "--run" in c["argv"])
     assert compile_call["argv"][0] == audit_call["argv"][0] == str(toolchain_lean)
-    assert compile_call["env"]["LEAN_PATH"] == audit_call["env"]["LEAN_PATH"] == dumped["LEAN_PATH"]
+    # The compile step needs the project's LEAN_PATH to import its modules.
+    assert compile_call["env"]["LEAN_PATH"] == dumped["LEAN_PATH"]
+    # The audit must not: `lean --run` elaborates the script's own `import Lean` through
+    # LEAN_PATH before AuditDecl can put the toolchain first, and the project's build
+    # directory is writable by the compile step. Same for shared-library search paths.
+    for var in ("LEAN_PATH", "LD_LIBRARY_PATH"):
+        assert var not in audit_call["env"], var
+    assert audit_call["env"]["HOME"] == "/home/u"
+    # Nothing on the audit's PATH comes from the project (its build directory is writable).
+    assert "/proj" not in audit_call["env"]["PATH"]
+    # Project directories still reach the auditor, which searches them after the toolchain.
+    assert "path=/proj/.lake/build/lib/lean" in audit_call["argv"]
 
 
 def test_lake_mode_fails_closed_when_lake_env_fails(tmp_path: Path) -> None:
@@ -400,3 +419,60 @@ def test_lake_mode_fails_closed_when_lake_env_fails(tmp_path: Path) -> None:
     res = audit_declaration(target_file, "ok", project_root=tmp_path, lake_bin="lake", runner=fake_runner)
     assert not res.ok
     assert "lake env" in res.reason, res.reason
+
+
+def test_check_proof_runs_lake_once_and_accepts_a_fixed_environment(tmp_path: Path) -> None:
+    # In a judge loop one submission could rewrite the lakefile before the next is checked,
+    # so the environment is resolved once and can be passed in for a whole batch.
+    from open_math_kit.lean_ast import LeanEnvironment, check_proof_against_statement
+
+    stmt = tmp_path / "Statement.lean"
+    stmt.write_text("theorem ok : True := sorry\n", encoding="utf-8")
+    proof = tmp_path / "Proof.lean"
+    proof.write_text("theorem ok : True := trivial\n", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def fake_runner(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[:2] == ["lake", "env"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"PATH": "/usr/bin"}) + "\n", "")
+        if "-o" in argv:
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 1, "", "stop here")
+
+    check_proof_against_statement(stmt, proof, "ok", project_root=tmp_path, lake_bin="lake", runner=fake_runner)
+    assert sum(c[:2] == ["lake", "env"] for c in calls) == 1, calls
+
+    calls.clear()
+    fixed = LeanEnvironment("/tc/bin/lean", {"PATH": "/usr/bin"})
+    check_proof_against_statement(stmt, proof, "ok", lean_env=fixed, runner=fake_runner)
+    assert not any(c[:2] == ["lake", "env"] for c in calls), calls
+    assert all(c[0] == "/tc/bin/lean" for c in calls), calls
+
+
+def test_lean_environment_pins_the_toolchain_binary_behind_a_version_manager(tmp_path: Path) -> None:
+    # elan's `lean` chooses a toolchain from a `lean-toolchain` file in the working
+    # directory or any parent (/tmp included), which candidate code can write. So the
+    # toolchain's own binary is fixed before the candidate runs.
+    from open_math_kit.lean_ast import resolve_lean_environment
+
+    real = tmp_path / "toolchain" / "bin" / "lean"
+    proxy = tmp_path / "elan" / "bin" / "lean"
+    for exe in (real, proxy):
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        exe.chmod(0o755)
+    seen: list[list[str]] = []
+
+    def fake_runner(argv, **kwargs):
+        seen.append(list(argv))
+        if argv[1:] == ["--print-prefix"]:
+            return subprocess.CompletedProcess(argv, 0, f"{real.parent.parent}\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    env = resolve_lean_environment(
+        lean_bin=str(proxy), use_lake_env=False, env={"PATH": "/usr/bin"}, runner=fake_runner,
+    )
+    assert env.lean == str(real)
+    assert seen == [[str(proxy), "--print-prefix"]]

@@ -13,7 +13,9 @@ program only reads the resulting `.olean` as data:
      or a `--trusted-path` prefix it is trusted, otherwise untrusted. The
      toolchain directory is searched first, so an untrusted directory cannot
      shadow a toolchain module name.
-  2. Untrusted modules are read with `readModuleData`, as plain data. They are
+  2. Untrusted modules are read with `readModuleData`, as plain data, and the
+     cached data of every name, level and expression in them is recomputed and
+     compared (the kernel trusts those hashes and flags). They are
      never passed to `importModules`, which on older toolchains (4.16) loads
      environment extensions and so evaluates code stored in the module (parser
      and delaborator attributes). Module-system (split) `.olean` files are not
@@ -46,6 +48,8 @@ Usage:
 `require-untrusted` fails the audit if <Module> itself resolves to a trusted
 path; callers set it for a freshly compiled candidate, so that a trusted module
 with the same name cannot stand in for it.
+Run it with LEAN_PATH unset: `lean --run` resolves this script's own imports
+through LEAN_PATH before the toolchain. Pass extra directories as `path=`.
 (Options are `key=value` tokens because the `lean` executable intercepts
 `--`-prefixed arguments that follow the script.)
 
@@ -266,6 +270,162 @@ private def parseArgs : List String → Except String CliConfig
   | "module" :: mod :: decl :: rest => parseFlags { module := mod, declName := decl } rest
   | _ => .error usage
 
+/-! ### Cached data
+
+Every `Name`, `Level` and `Expr` object stores data computed when it was built: a hash,
+and for `Level`/`Expr` also flags such as "has free variables" and the loose bound
+variable range. Objects read from an `.olean` carry whatever the file says, and the
+kernel trusts these fields (for example, it skips its free-variable check when the
+flag is clear). So every untrusted object is checked bottom-up: its stored data must
+equal the data recomputed from its children, using Lean's own formulas (the
+`@[computed_field]` definitions in `Init/Prelude.lean`, `Lean/Level.lean` and
+`Lean/Expr.lean`). Walks are memoised by object address; the `Expr` walk uses an
+explicit stack so deep proof terms cannot overflow it. -/
+
+private def exprWord (d : Expr.Data) : UInt64 := d
+private def levelWord (d : Level.Data) : UInt64 := d
+
+private unsafe def checkNameImpl (seen : IO.Ref (Std.HashSet USize)) (n : Name) : IO Bool := do
+  let k := ptrAddrUnsafe n
+  if (← seen.get).contains k then return true
+  let ok ← match n with
+    | .anonymous => pure (n.hash == 1723)
+    | .str p str => do
+      if !(← checkNameImpl seen p) then return false
+      pure (n.hash == mixHash p.hash str.hash)
+    | .num p v => do
+      if !(← checkNameImpl seen p) then return false
+      pure (n.hash == mixHash p.hash (if v < UInt64.size then UInt64.ofNat v else 17))
+  if ok then seen.modify (·.insert k)
+  return ok
+
+private unsafe def checkLevelImpl (seen : IO.Ref (Std.HashSet USize)) (l : Level) : IO Bool := do
+  let k := ptrAddrUnsafe l
+  if (← seen.get).contains k then return true
+  let ok ← match l with
+    | .zero => pure (levelWord l.data == levelWord (Level.mkData 2221 0 false false))
+    | .mvar _ => pure false  -- never part of a closed declaration
+    | .param n => do
+      if !(← checkNameImpl seen n) then return false
+      pure (levelWord l.data == levelWord (Level.mkData (mixHash 2239 n.hash) 0 false true))
+    | .succ u => do
+      if !(← checkLevelImpl seen u) then return false
+      pure (levelWord l.data == levelWord (Level.mkData (mixHash 2243 u.data.hash)
+        (u.data.depth.toNat + 1) u.data.hasMVar u.data.hasParam))
+    | .max u v => do
+      if !(← checkLevelImpl seen u) || !(← checkLevelImpl seen v) then return false
+      pure (levelWord l.data == levelWord (Level.mkData (mixHash 2251 (mixHash u.data.hash v.data.hash))
+        (Nat.max u.data.depth.toNat v.data.depth.toNat + 1)
+        (u.data.hasMVar || v.data.hasMVar) (u.data.hasParam || v.data.hasParam)))
+    | .imax u v => do
+      if !(← checkLevelImpl seen u) || !(← checkLevelImpl seen v) then return false
+      pure (levelWord l.data == levelWord (Level.mkData (mixHash 2267 (mixHash u.data.hash v.data.hash))
+        (Nat.max u.data.depth.toNat v.data.depth.toNat + 1)
+        (u.data.hasMVar || v.data.hasMVar) (u.data.hasParam || v.data.hasParam)))
+  if ok then seen.modify (·.insert k)
+  return ok
+
+/-- Expected data of `e`, given that its children's stored data is already verified. -/
+private def expectedExprData : Expr → Option Expr.Data
+  | .bvar i => some (Expr.mkData (mixHash 7 (hash i)) (i + 1))
+  | .fvar _ => none
+  | .mvar _ => none
+  | .sort l => some (Expr.mkData (mixHash 11 (hash l)) 0 0 false false l.hasMVar l.hasParam)
+  | .const n ls => some (Expr.mkData (mixHash 5 (mixHash (hash n) (hash ls))) 0 0 false false
+      (ls.any Level.hasMVar) (ls.any Level.hasParam))
+  | .app f a => some (Expr.mkAppData f.data a.data)
+  | .lam _ t b _ | .forallE _ t b _ =>
+    let d := (max t.data.approxDepth.toUInt32 b.data.approxDepth.toUInt32) + 1
+    some (Expr.mkDataForBinder (mixHash d.toUInt64 (mixHash t.data.hash b.data.hash))
+      (max t.data.looseBVarRange.toNat (b.data.looseBVarRange.toNat - 1)) d
+      (t.data.hasFVar || b.data.hasFVar) (t.data.hasExprMVar || b.data.hasExprMVar)
+      (t.data.hasLevelMVar || b.data.hasLevelMVar) (t.data.hasLevelParam || b.data.hasLevelParam))
+  | .letE _ t v b _ =>
+    let d := (max (max t.data.approxDepth.toUInt32 v.data.approxDepth.toUInt32) b.data.approxDepth.toUInt32) + 1
+    some (Expr.mkDataForLet (mixHash d.toUInt64 (mixHash t.data.hash (mixHash v.data.hash b.data.hash)))
+      (max (max t.data.looseBVarRange.toNat v.data.looseBVarRange.toNat) (b.data.looseBVarRange.toNat - 1)) d
+      (t.data.hasFVar || v.data.hasFVar || b.data.hasFVar)
+      (t.data.hasExprMVar || v.data.hasExprMVar || b.data.hasExprMVar)
+      (t.data.hasLevelMVar || v.data.hasLevelMVar || b.data.hasLevelMVar)
+      (t.data.hasLevelParam || v.data.hasLevelParam || b.data.hasLevelParam))
+  | .lit l => some (Expr.mkData (mixHash 3 (hash l)))
+  | .mdata _ e =>
+    let d := e.data.approxDepth.toUInt32 + 1
+    some (Expr.mkData (mixHash d.toUInt64 e.data.hash) e.data.looseBVarRange.toNat d
+      e.data.hasFVar e.data.hasExprMVar e.data.hasLevelMVar e.data.hasLevelParam)
+  | .proj s i e =>
+    let d := e.data.approxDepth.toUInt32 + 1
+    some (Expr.mkData (mixHash d.toUInt64 (mixHash (hash s) (mixHash (hash i) e.data.hash)))
+      e.data.looseBVarRange.toNat d e.data.hasFVar e.data.hasExprMVar e.data.hasLevelMVar e.data.hasLevelParam)
+
+private def exprChildren : Expr → Array Expr
+  | .app f a => #[f, a]
+  | .lam _ t b _ | .forallE _ t b _ => #[t, b]
+  | .letE _ t v b _ => #[t, v, b]
+  | .mdata _ e | .proj _ _ e => #[e]
+  | _ => #[]
+
+/-- Names and levels an `Expr` node holds directly (they feed its hash and flags). -/
+private def exprLeaves : Expr → Array Name × List Level
+  | .const n ls => (#[n], ls)
+  | .sort l => (#[], [l])
+  | .proj s _ _ => (#[s], [])
+  | _ => (#[], [])
+
+private unsafe def checkExprsImpl (seen : IO.Ref (Std.HashSet USize)) (roots : Array Expr) :
+    IO (Option String) := do
+  let mut stack : Array (Expr × Bool) := roots.map fun e => (e, false)
+  while true do
+    let some (e, expanded) := stack.back? | break
+    stack := stack.pop
+    let k := ptrAddrUnsafe e
+    if (← seen.get).contains k then continue
+    if !expanded then
+      stack := stack.push (e, true)
+      for c in exprChildren e do stack := stack.push (c, false)
+      continue
+    let (names, levels) := exprLeaves e
+    for n in names do
+      if !(← checkNameImpl seen n) then return some s!"name '{n}' has a forged hash"
+    for l in levels do
+      if !(← checkLevelImpl seen l) then return some "a universe level has forged cached data"
+    match expectedExprData e with
+    | none => return some "a free variable or metavariable"
+    | some d => if exprWord e.data != exprWord d then return some "an expression with forged cached data"
+    seen.modify (·.insert k)
+  return none
+
+/-- Names and expressions of one constant whose cached data the kernel may rely on. -/
+private def constantParts (ci : ConstantInfo) : Array Name × Array Expr :=
+  let names := #[ci.name] ++ ci.levelParams.toArray
+  match ci with
+  | .defnInfo d => (names ++ d.all.toArray, #[d.type, d.value])
+  | .thmInfo t => (names ++ t.all.toArray, #[t.type, t.value])
+  | .opaqueInfo o => (names ++ o.all.toArray, #[o.type, o.value])
+  | .axiomInfo a => (names, #[a.type])
+  | .inductInfo i => (names ++ i.all.toArray ++ i.ctors.toArray, #[i.type])
+  | .ctorInfo c => (names.push c.induct, #[c.type])
+  | .recInfo r => (names ++ r.all.toArray ++ r.rules.toArray.map (·.ctor), #[r.type] ++ r.rules.toArray.map (·.rhs))
+  | .quotInfo q => (names, #[q.type])
+
+private unsafe def checkModuleDataImpl (md : ModuleData) : IO (Option String) := do
+  let seen ← IO.mkRef ({} : Std.HashSet USize)
+  for imp in md.imports do
+    if !(← checkNameImpl seen imp.module) then return some s!"module name '{imp.module}' has a forged hash"
+  for n in md.constNames do
+    if !(← checkNameImpl seen n) then return some s!"name '{n}' has a forged hash"
+  for ci in md.constants do
+    let (names, exprs) := constantParts ci
+    for n in names do
+      if !(← checkNameImpl seen n) then return some s!"name '{n}' has a forged hash"
+    if let some err ← checkExprsImpl seen exprs then
+      return some s!"constant '{ci.name}' contains {err}"
+  return none
+
+/-- `none` if every cached hash and flag in `md` is what Lean computes for it. -/
+@[implemented_by checkModuleDataImpl]
+private opaque checkModuleData (md : ModuleData) : IO (Option String)
+
 /-- Whether the kernel's copy `k` of a constant is the record `c` the `.olean` gave.
 Field by field: `ConstantInfo` has no `BEq` instance before Lean 4.36, nor do
 `InductiveVal` and `QuotVal` on 4.16. Quotients never reach here (rejected earlier). -/
@@ -302,15 +462,19 @@ def main (args : List String) : IO UInt32 := do
   let some sysroot := (← IO.appDir).parent
     | return (← fail "cannot determine the Lean toolchain directory")
   let sysLib ← IO.FS.realPath (sysroot / "lib" / "lean")
-  Lean.initSearchPath sysroot
-  let envPath := (← Lean.searchPathRef.get).filter (· != sysroot / "lib" / "lean")
+  -- `lean --run` resolves this script's own `import Lean` through LEAN_PATH, ahead of the
+  -- toolchain, before `main` runs. A writable directory there could plant code in this
+  -- process, so directories must come as `path=` options, which are searched afterwards.
+  if let some lp ← IO.getEnv "LEAN_PATH" then
+    if !lp.isEmpty then
+      return (← fail "LEAN_PATH must not be set for the auditor; pass directories as path=DIR")
   let mut trustedPrefixes : Array String := #[sysLib.toString]
   for p in cfg.trustedPaths do
     try trustedPrefixes := trustedPrefixes.push (← IO.FS.realPath p).toString
     catch _ => return (← fail s!"trusted path does not exist: {p}")
   let sp : List System.FilePath :=
     [sysLib] ++ cfg.trustedPaths.toList.map System.FilePath.mk ++
-    cfg.paths.toList.map System.FilePath.mk ++ envPath
+    cfg.paths.toList.map System.FilePath.mk
   Lean.searchPathRef.set sp
 
   let modName := cfg.module.toName
@@ -337,6 +501,9 @@ def main (args : List String) : IO UInt32 := do
         return (← fail s!"module '{m}' is a module-system (`module`) file; untrusted modules must be ordinary Lean files")
     let (md, _region) ← try readModuleData olean
       catch e => return (← fail s!"cannot read the .olean of module '{m}': {e}")
+    -- Before anything hashes or inspects these objects (see "Cached data" above).
+    if let some err ← checkModuleData md then
+      return (← fail s!"module '{m}' was not written by Lean: {err}")
     untrustedMods := untrustedMods.push (m, md)
     todo := todo ++ md.imports.map (·.module)
 

@@ -385,13 +385,63 @@ FORGED = Path(__file__).parent / "fixtures" / "forged_olean"
 @pytest.mark.parametrize(
     ("case", "decl"),
     [("inductive_ghost_entry", "thm"), ("inductive_block_names_def", "collatz"),
-     ("redeclares_trusted", "thm")],
+     ("redeclares_trusted", "thm"), ("cached_data_hides_fvar", "thm"),
+     ("name_hash_forged", "thm"), ("level_data_forged", "thm")],
 )
 def test_forged_olean_is_rejected(case: str, decl: str) -> None:
     d = FORGED / case
     res = check_proof_against_statement(d / "Statement.lean", d / "Proof.lean", decl, use_lake_env=False)
     assert not res.ok, f"{case}: forged proof accepted"
     assert not any("PANIC" in r for r in res.reasons), res.reasons
+
+
+@needs_lean
+@pytest.mark.parametrize("case", ["cached_data_hides_fvar", "name_hash_forged", "level_data_forged"])
+def test_forged_cached_data_is_detected_before_replay(case: str) -> None:
+    # The kernel trusts cached hashes and flags (for instance it skips its free-variable
+    # check when the flag says there are none), so they must be recomputed first.
+    d = FORGED / case
+    res = check_proof_against_statement(d / "Statement.lean", d / "Proof.lean", "thm", use_lake_env=False)
+    assert not res.ok
+    assert any("was not written by Lean" in r for r in res.reasons), res.reasons
+
+
+@needs_lean
+def test_audit_alone_rejects_a_proof_of_false_via_a_hidden_free_variable() -> None:
+    # Without a statement to compare against, the audit result itself must not
+    # report a clean theorem for a value the kernel never checked properly.
+    d = FORGED / "cached_data_hides_fvar"
+    res = audit_declaration(d / "Proof.lean", "thm", use_lake_env=False)
+    assert not res.ok and res.returncode != 0
+    assert "was not written by Lean" in res.stderr + res.stdout
+
+
+@needs_lean
+def test_auditor_refuses_to_run_with_lean_path_set(tmp_path: Path) -> None:
+    # `lean --run` resolves the auditor's own `import Lean` through LEAN_PATH before
+    # the toolchain, so a writable directory there could plant code in the auditor.
+    script = Path(__file__).resolve().parents[1] / "lean" / "AuditDecl.lean"
+    env = {**os.environ, "LEAN_PATH": str(tmp_path)}
+    proc = subprocess.run(
+        ["lean", "--run", str(script), "module", "Init", "True"],
+        capture_output=True, text=True, env=env, timeout=300,
+    )
+    assert proc.returncode != 0
+    assert "LEAN_PATH must not be set" in proc.stdout + proc.stderr
+
+
+HONEST = Path(__file__).parent / "fixtures" / "honest"
+
+
+@needs_lean
+@pytest.mark.parametrize("case", sorted(p.name for p in HONEST.iterdir() if p.is_dir()))
+def test_honest_proofs_using_common_declaration_forms_are_accepted(case: str) -> None:
+    version = subprocess.run(["lean", "--version"], capture_output=True, text=True).stdout
+    if case.startswith("nested") and "4.29.0-rc8" in version:
+        pytest.xfail("kernel replay of nested inductive types fails on Lean 4.29.0-rc8")
+    d = HONEST / case
+    res = check_proof_against_statement(d / "Statement.lean", d / "Proof.lean", "thm", use_lake_env=False)
+    assert res.ok, res.reasons
 
 
 @needs_lean

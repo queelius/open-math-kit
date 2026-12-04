@@ -472,6 +472,30 @@ def _kill_group(pgid: int) -> None:
         pass
 
 
+# Variables the audit process keeps from the captured environment. Everything else is
+# dropped: `LEAN_PATH` (the audit's own `import Lean` would be resolved through it, before
+# the toolchain, from directories the compile step can write) and shared-library search
+# paths such as `LD_LIBRARY_PATH` in particular. Project directories from `LEAN_PATH` are
+# passed to the auditor as `path=` options instead, which it searches after the toolchain.
+_AUDIT_ENV_KEEP = frozenset({"HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TERM"})
+_AUDIT_ENV_KEEP_PREFIXES = ("LC_", "ELAN")
+
+
+def _audit_environment(captured: Mapping[str, str], lean: str) -> dict[str, str]:
+    kept = {
+        k: v for k, v in captured.items()
+        if k in _AUDIT_ENV_KEEP or k.startswith(_AUDIT_ENV_KEEP_PREFIXES)
+    }
+    # The toolchain's directory and the system default only: the project's PATH entries
+    # (such as its build directory) are writable by the compile step.
+    kept["PATH"] = os.pathsep.join(
+        p for p in (str(Path(lean).parent) if os.sep in lean else "", os.defpath) if p
+    )
+    # A Lean panic continues with a default value; the auditor must stop instead.
+    kept["LEAN_ABORT_ON_PANIC"] = "1"
+    return kept
+
+
 class LeanEnvironmentError(RuntimeError):
     """The Lean executable or its environment could not be determined."""
 
@@ -533,11 +557,25 @@ def resolve_lean_environment(
         run_env = dumped
     name = lean_bin or run_env.get("LEAN") or os.environ.get("OPEN_MATH_KIT_LEAN", "lean")
     found = shutil.which(name, path=run_env.get("PATH")) or shutil.which(name)
-    if found is None and Path(name).is_absolute():
-        found = name
-    if found is None:
-        raise LeanEnvironmentError(f"cannot find the Lean executable {name!r}")
-    return LeanEnvironment(str(Path(found).absolute()), run_env)
+    # If it is not found here, keep the name: launching it then fails, which fails the audit.
+    lean = str(Path(found).absolute()) if found else name
+    # A version manager's `lean` (elan) picks a toolchain from `lean-toolchain` files in
+    # the working directory and its parents, which candidate code can write. Ask it once,
+    # now, for the toolchain it means, and run that toolchain's binary from here on.
+    try:
+        proc = runner(
+            [lean, "--print-prefix"],
+            cwd=str(project_root) if project_root is not None else None,
+            env=run_env, capture_output=True, text=True, timeout=timeout_sec, check=False,
+        )
+        prefix = proc.stdout.strip().splitlines()[-1] if proc.returncode == 0 and proc.stdout.strip() else ""
+    except (subprocess.TimeoutExpired, OSError):
+        prefix = ""
+    if prefix:
+        pinned = Path(prefix) / "bin" / Path(lean).name
+        if pinned.is_file():
+            lean = str(pinned)
+    return LeanEnvironment(lean, run_env)
 
 
 @dataclass(frozen=True)
@@ -660,6 +698,7 @@ def audit_declaration(
     env: Mapping[str, str] | None = None,
     nonce: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = run_in_process_group,
+    lean_env: LeanEnvironment | None = None,
 ) -> DeclAuditResult:
     """Audit ``decl_name`` in a Lean file (``mode="file"``) or a built module (``mode="module"``).
 
@@ -677,14 +716,16 @@ def audit_declaration(
     run_nonce = nonce if nonce is not None else secrets.token_hex(16)
     t0 = time.monotonic()
 
-    # Fixed before the candidate runs; no later step may run `lake`.
-    try:
-        lean_env = resolve_lean_environment(
-            project_root=project_root, lake_bin=lake_bin, lean_bin=lean_bin,
-            use_lake_env=use_lake_env, env=env, runner=runner,
-        )
-    except LeanEnvironmentError as exc:
-        return _failed_result(str(exc), allowed_set, 127, time.monotonic() - t0)
+    # Fixed before the candidate runs; no later step may run `lake`. When judging several
+    # candidates, resolve it once with resolve_lean_environment and pass it as `lean_env`.
+    if lean_env is None:
+        try:
+            lean_env = resolve_lean_environment(
+                project_root=project_root, lake_bin=lake_bin, lean_bin=lean_bin,
+                use_lake_env=use_lake_env, env=env, runner=runner,
+            )
+        except LeanEnvironmentError as exc:
+            return _failed_result(str(exc), allowed_set, 127, time.monotonic() - t0)
 
     with tempfile.TemporaryDirectory(prefix="omk-audit-") as tmp:
         if mode == "file":
@@ -706,11 +747,13 @@ def audit_declaration(
         else:
             module = str(target)
 
+        # The project's LEAN_PATH reaches the auditor as options, never as LEAN_PATH.
+        project_dirs = [d for d in lean_env.env.get("LEAN_PATH", "").split(os.pathsep) if d]
         cmd = build_audit_decl_cmd(
             module,
             decl_name,
             nonce=run_nonce,
-            search_paths=search_paths,
+            search_paths=[*search_paths, *project_dirs],
             trusted_paths=[str(p) for p in trusted_paths],
             holes=holes,
             closure=closure,
@@ -718,8 +761,7 @@ def audit_declaration(
             audit_script=audit_script,
             lean_bin=lean_env.lean,
         )
-        # A Lean panic continues with a default value; the auditor must stop instead.
-        audit_env = {**lean_env.env, "LEAN_ABORT_ON_PANIC": "1"}
+        audit_env = _audit_environment(lean_env.env, lean_env.lean)
         audit_cwd = tmp if mode == "file" else (str(project_root) if project_root is not None else None)
         try:
             proc = runner(
@@ -830,6 +872,19 @@ def check_proof_against_statement(
     hole is a natural-number literal.
     """
     holes = tuple(holes)
+    # One environment for both audits, fixed before the candidate is compiled.
+    if audit_kwargs.get("lean_env") is None:
+        try:
+            audit_kwargs["lean_env"] = resolve_lean_environment(
+                project_root=audit_kwargs.get("project_root"),
+                lake_bin=audit_kwargs.get("lake_bin"),
+                lean_bin=audit_kwargs.get("lean_bin"),
+                use_lake_env=audit_kwargs.get("use_lake_env", True),
+                env=audit_kwargs.get("env"),
+                runner=audit_kwargs.get("runner", run_in_process_group),
+            )
+        except LeanEnvironmentError as exc:
+            return ProofCheckResult(False, decl_name, (str(exc),), {}, None, None)
     stmt = audit_declaration(
         statement, decl_name, holes=holes, closure=True,
         allowed_axioms=allowed_axioms, **audit_kwargs,

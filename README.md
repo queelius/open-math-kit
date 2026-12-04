@@ -160,8 +160,19 @@ What `audit-decl` and `check-proof` check:
 
 - The Lean environment is fixed before any candidate code runs: in a Lake
   project, `lake env` runs once, up front, to capture `LEAN_PATH` and the
-  toolchain's `lean`. Nothing afterwards runs `lake`, which would elaborate a
-  lakefile the candidate could have rewritten.
+  toolchain's `lean`, and the toolchain's own binary is located (`lean
+  --print-prefix`) so that elan cannot later switch toolchains because of a
+  `lean-toolchain` file the candidate wrote. Nothing afterwards runs `lake`,
+  which would elaborate a lakefile the candidate could have rewritten.
+  `check-proof` resolves the environment once for both of its audits; a judge
+  checking many submissions can resolve it once (`resolve_lean_environment`)
+  and pass it to every call as `lean_env`.
+- The audit process does not get the project's `LEAN_PATH` (Lean resolves the
+  auditor script's own `import Lean` through it, before the toolchain, so a
+  planted `Lean.olean` in a writable build directory would run inside the
+  auditor), its `LD_LIBRARY_PATH`, or its `PATH`. Project directories are
+  passed as options and searched after the toolchain. The auditor refuses to
+  run with `LEAN_PATH` set.
 - The candidate is compiled with `lean -o` in its own process group, which is
   killed afterwards. Nothing it prints is used. The audit process reads
   untrusted `.olean` files with `readModuleData`, as data: it never loads their
@@ -170,6 +181,12 @@ What `audit-decl` and `check-proof` check:
   searches the running toolchain's `lib/lean` first, so a candidate cannot
   shadow toolchain modules, and a trusted module cannot stand in for the
   compiled candidate.
+- Lean stores a hash and flags (such as "contains free variables") in every
+  name, universe level and expression, and the kernel trusts them. An `.olean`
+  is just bytes, so before anything else the auditor recomputes these for every
+  object in an untrusted module and rejects the module if any differs, or if it
+  contains a free variable or metavariable at all. (A cleared "has free
+  variables" flag otherwise lets a proof of `False` through the kernel.)
 - Every constant from a module outside the toolchain (and outside any
   `--trusted-path`) is re-checked by the kernel. The `.olean` is the
   candidate's own data, so the auditor does not trust its tables: entries must
@@ -212,6 +229,9 @@ What it may wrongly reject:
   auto-generated names (for example of anonymous instances).
 - A statement that declares its own `axiom` can never be proved, because every
   axiom the candidate declares is rejected.
+- On Lean 4.29.0-rc8, kernel replay fails for nested inductive types (with
+  "No such recursor ...rec_1"), so statements that define one are rejected on
+  that release candidate. Lean 4.16, 4.33 and later are not affected.
 
 The regression suite (`tests/test_lean_audit_security.py`, with hand-forged
 `.olean` cases in `tests/fixtures/forged_olean/`) contains each of these
