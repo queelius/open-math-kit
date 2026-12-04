@@ -386,7 +386,7 @@ FORGED = Path(__file__).parent / "fixtures" / "forged_olean"
     ("case", "decl"),
     [("inductive_ghost_entry", "thm"), ("inductive_block_names_def", "collatz"),
      ("redeclares_trusted", "thm"), ("cached_data_hides_fvar", "thm"),
-     ("name_hash_forged", "thm"), ("level_data_forged", "thm")],
+     ("name_hash_forged", "thm"), ("level_data_forged", "thm"), ("expr_hash_forged", "thm")],
 )
 def test_forged_olean_is_rejected(case: str, decl: str) -> None:
     d = FORGED / case
@@ -396,14 +396,20 @@ def test_forged_olean_is_rejected(case: str, decl: str) -> None:
 
 
 @needs_lean
-@pytest.mark.parametrize("case", ["cached_data_hides_fvar", "name_hash_forged", "level_data_forged"])
-def test_forged_cached_data_is_detected_before_replay(case: str) -> None:
+@pytest.mark.parametrize(
+    ("case", "detail"),
+    [("cached_data_hides_fvar", "free variable or metavariable"),
+     ("name_hash_forged", "name 'thm' has a forged hash"),
+     ("level_data_forged", "universe level has forged cached data"),
+     ("expr_hash_forged", "expression with forged cached data")],
+)
+def test_forged_cached_data_is_detected_before_replay(case: str, detail: str) -> None:
     # The kernel trusts cached hashes and flags (for instance it skips its free-variable
     # check when the flag says there are none), so they must be recomputed first.
     d = FORGED / case
     res = check_proof_against_statement(d / "Statement.lean", d / "Proof.lean", "thm", use_lake_env=False)
     assert not res.ok
-    assert any("was not written by Lean" in r for r in res.reasons), res.reasons
+    assert any("was not written by Lean" in r and detail in r for r in res.reasons), res.reasons
 
 
 @needs_lean

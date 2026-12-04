@@ -19,8 +19,9 @@ what an untrusted candidate can always do. Against the matching `Statement.lean`
   while checking the function, and clears the cached "has free variables" bit of
   the nodes that contain it. The kernel skips its free-variable check, resolves
   the variable to `h : False`, and accepts `2 + 2 = 5`.
-- `name_hash_forged`, `level_data_forged`: an otherwise honest `.olean` with one
-  cached name hash, or one universe level's cached data, changed. These are
-  rejected by the cached-data check before anything uses the hash.
+- `name_hash_forged`, `level_data_forged`, `expr_hash_forged`: an otherwise
+  honest `.olean` with one cached word changed (a name's hash, a universe level's
+  data, or the hash bits of the expression `True`). These are rejected by the
+  cached-data check before anything uses them.
 
 Found by independent (AI) review of open-math-kit 0.2.0 before release.
