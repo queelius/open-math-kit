@@ -10,8 +10,8 @@ authors:
 repository-code: "https://github.com/queelius/open-math-kit"
 url: "https://queelius.github.io/open-math-kit/"
 license: Apache-2.0
-version: "0.1.0"
-date-released: "2026-12-01"
+version: "0.2.0"
+date-released: "2026-12-03"
 keywords:
   - lean4
   - formal-verification

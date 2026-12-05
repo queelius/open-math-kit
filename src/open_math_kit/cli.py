@@ -26,6 +26,7 @@ from open_math_kit.hygiene import (
 from open_math_kit.lean_ast import (
     audit_declaration,
     audit_declaration_output,
+    check_proof_against_statement,
 )
 from open_math_kit.ledger import (
     LedgerError,
@@ -204,10 +205,55 @@ def _cmd_audit_decl(args: argparse.Namespace) -> int:
             lean_bin=args.lean_bin,
             use_lake_env=not args.no_lake_env,
             timeout_sec=args.timeout,
+            search_paths=tuple(args.path or ()),
+            trusted_paths=tuple(args.trusted_path or ()),
+            holes=tuple(args.hole or ()),
         )
 
     print(json.dumps(res.to_dict(), indent=2))
     return 0 if res.ok else 1
+
+
+def _cmd_check_proof(args: argparse.Namespace) -> int:
+    allowed = set(STANDARD_AXIOMS) if not args.allow else set(args.allow)
+    res = check_proof_against_statement(
+        Path(args.statement),
+        Path(args.proof),
+        args.decl,
+        holes=tuple(args.hole or ()),
+        allowed_axioms=allowed,
+        project_root=Path(args.project_root) if args.project_root else None,
+        search_paths=tuple(args.path or ()),
+        trusted_paths=tuple(args.trusted_path or ()),
+        audit_script=Path(args.audit_script) if args.audit_script else None,
+        lake_bin=args.lake_bin,
+        lean_bin=args.lean_bin,
+        use_lake_env=not args.no_lake_env,
+        timeout_sec=args.timeout,
+    )
+    print(json.dumps(res.to_dict(), indent=2))
+    return 0 if res.ok else 1
+
+
+def _add_lean_run_options(p: argparse.ArgumentParser) -> None:
+    """Options shared by commands that compile and audit Lean code."""
+    p.add_argument("--project-root", default=None, help="Lean project root directory (for 'lake env')")
+    p.add_argument(
+        "--path",
+        action="append",
+        help="Extra .olean search directory; its modules are kernel-replayed (repeatable)",
+    )
+    p.add_argument(
+        "--trusted-path",
+        action="append",
+        help="Directory of prebuilt, trusted .oleans (e.g. a read-only Mathlib build); "
+        "its modules are not replayed (repeatable)",
+    )
+    p.add_argument("--audit-script", default=None, help="Override path to AuditDecl.lean")
+    p.add_argument("--lake-bin", default=None, help="Override lake executable")
+    p.add_argument("--lean-bin", default=None, help="Override lean executable")
+    p.add_argument("--no-lake-env", action="store_true", help="Invoke lean directly without 'lake env'")
+    p.add_argument("--timeout", type=float, default=600.0, help="Timeout per Lean process, in seconds")
 
 
 def _cmd_render_state(args: argparse.Namespace) -> int:
@@ -297,8 +343,13 @@ def build_parser() -> argparse.ArgumentParser:
         "audit-decl",
         help="Audit a Lean 4 declaration directly from Lean.Environment JSON",
     )
-    p_aud.add_argument("--file", default=None, help="Path to Lean 4 source file to elaborate and audit")
+    p_aud.add_argument(
+        "--file",
+        default=None,
+        help="Lean 4 source file: compiled in one process, then audited with kernel replay in another",
+    )
     p_aud.add_argument("--module", default=None, help="Compiled Lean 4 module name to import and audit")
+    p_aud.add_argument("--hole", action="append", help="Answer definition to report as a literal (repeatable)")
     p_aud.add_argument(
         "--from-json",
         default=None,
@@ -323,13 +374,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         help="Forbidden direct dependency constant name (repeatable)",
     )
-    p_aud.add_argument("--project-root", default=None, help="Lean project root directory")
-    p_aud.add_argument("--audit-script", default=None, help="Override path to AuditDecl.lean")
-    p_aud.add_argument("--lake-bin", default=None, help="Override lake executable")
-    p_aud.add_argument("--lean-bin", default=None, help="Override lean executable")
-    p_aud.add_argument("--no-lake-env", action="store_true", help="Invoke lean directly without 'lake env'")
-    p_aud.add_argument("--timeout", type=float, default=600.0, help="Lean audit timeout in seconds")
+    _add_lean_run_options(p_aud)
     p_aud.set_defaults(func=_cmd_audit_decl)
+
+    p_chk = sub.add_parser(
+        "check-proof",
+        help="Check that a proof file proves exactly a theorem stated in a trusted statement file",
+    )
+    p_chk.add_argument("--statement", required=True, help="Trusted statement .lean file (may contain sorry)")
+    p_chk.add_argument("--proof", required=True, help="Candidate proof .lean file (untrusted)")
+    p_chk.add_argument("--decl", required=True, help="Target theorem name")
+    p_chk.add_argument(
+        "--hole",
+        action="append",
+        help="Answer definition the proof must fill with a natural-number literal (repeatable)",
+    )
+    p_chk.add_argument("--allow", action="append", help="Allowed axiom (repeatable)")
+    _add_lean_run_options(p_chk)
+    p_chk.set_defaults(func=_cmd_check_proof)
 
     p_state = sub.add_parser(
         "render-state",
