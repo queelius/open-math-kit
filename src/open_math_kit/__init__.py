@@ -13,6 +13,19 @@ from open_math_kit.axioms import (
     verify_olean_with_lean4checker,
 )
 from open_math_kit.cadical import CadicalPortfolio, SolveResult, SolveStatus, find_cadical
+from open_math_kit.certs import (
+    Color3Cert,
+    DisjointWalksNo,
+    DisjointWalksYes,
+    format_3col_cert,
+    format_nowalk_cert,
+    render_3col_unsat_lean,
+    render_disjoint_walks_no_lean,
+    render_disjoint_walks_yes_lean,
+    solve_3col_unsat,
+    solve_disjoint_walks_no,
+    solve_disjoint_walks_yes,
+)
 from open_math_kit.cluster import (
     CacheConfig,
     JobRequirements,
@@ -95,6 +108,17 @@ __all__ = [
     "SolveResult",
     "SolveStatus",
     "find_cadical",
+    "Color3Cert",
+    "DisjointWalksNo",
+    "DisjointWalksYes",
+    "format_3col_cert",
+    "format_nowalk_cert",
+    "render_3col_unsat_lean",
+    "render_disjoint_walks_no_lean",
+    "render_disjoint_walks_yes_lean",
+    "solve_3col_unsat",
+    "solve_disjoint_walks_no",
+    "solve_disjoint_walks_yes",
     "CacheConfig",
     "JobRequirements",
     "NodeInfo",

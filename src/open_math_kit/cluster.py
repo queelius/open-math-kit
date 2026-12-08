@@ -35,6 +35,7 @@ class NodeInfo:
     gpus: int = 0
     capabilities: frozenset[str] = frozenset()
     tags: frozenset[str] = frozenset()
+    cluster: str = ""
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,15 @@ class JobRequirements:
     required_capabilities: frozenset[str] = frozenset()
     prefer_gpu: bool = False
     require_gpu: bool = False
+    prefer_cpu_only: bool = False
     exclude_nodes: frozenset[str] = frozenset()
+    clusters: frozenset[str] = frozenset()
+
+
+def _count_gpus(val: Any) -> int:
+    if isinstance(val, (list, tuple, set)):
+        return len(val)
+    return _to_int(val, default=0)
 
 
 def _extract_capabilities(entry: Mapping[str, Any]) -> frozenset[str]:
@@ -67,10 +76,10 @@ def _extract_capabilities(entry: Mapping[str, Any]) -> frozenset[str]:
         for k in ("lean", "cadical", "gpu", "cuda", "slurm", "python", "gcc", "g++"):
             if cap_block.get(k):
                 caps.add(k)
-        if int(cap_block.get("gpus") or cap_block.get("gpu_count") or 0) > 0:
+        if _count_gpus(cap_block.get("gpus") or cap_block.get("gpu_count")) > 0:
             caps.add("gpu")
 
-    if int(entry.get("gpus") or entry.get("gpu_count") or 0) > 0:
+    if _count_gpus(entry.get("gpus") or entry.get("gpu_count")) > 0:
         caps.add("gpu")
     return frozenset(caps)
 
@@ -119,11 +128,18 @@ def parse_clab_status(payload: str | Mapping[str, Any]) -> list[NodeInfo]:
         name = str(entry.get("name") or entry.get("id") or fallback_name or "unknown")
         cap = entry.get("capacity") if isinstance(entry.get("capacity"), Mapping) else {}
         state = str(entry.get("state") or entry.get("status") or "online").lower()
-        online = bool(entry.get("online", state not in {"offline", "down", "drained", "dead"}))
+        drained = bool(entry.get("drained") or entry.get("draining"))
+        provisioning_only = bool(entry.get("provisioning_only"))
+        online = (
+            bool(entry.get("online", state not in {"offline", "down", "drained", "dead"}))
+            and not drained
+            and not provisioning_only
+        )
 
         total_cpus = _to_int(
             cap.get("total_cpus")
             or cap.get("cpus")
+            or entry.get("cpus_total")
             or entry.get("total_cpus")
             or entry.get("cpus"),
             default=0,
@@ -139,6 +155,7 @@ def parse_clab_status(payload: str | Mapping[str, Any]) -> list[NodeInfo]:
         total_ram = _to_float(
             cap.get("total_ram_gb")
             or cap.get("ram_gb")
+            or entry.get("ram_gb_total")
             or entry.get("total_ram_gb")
             or entry.get("ram_gb"),
             default=0.0,
@@ -158,15 +175,18 @@ def parse_clab_status(payload: str | Mapping[str, Any]) -> list[NodeInfo]:
         )
         wall_sec = _to_int(wall_raw) if wall_raw is not None else None
 
-        gpus = _to_int(
+        gpus = _count_gpus(
             cap.get("gpus")
             or cap.get("gpu_count")
             or entry.get("gpus")
-            or entry.get("gpu_count"),
-            default=0,
+            or entry.get("gpu_count")
         )
+        cluster = str(entry.get("cluster") or "").lower()
         tags_raw = entry.get("tags") or ()
-        tags = frozenset(str(t).lower() for t in tags_raw) if isinstance(tags_raw, (list, tuple, set)) else frozenset()
+        tag_set = {str(t).lower() for t in tags_raw} if isinstance(tags_raw, (list, tuple, set)) else set()
+        if cluster:
+            tag_set.add(cluster)
+        tags = frozenset(tag_set)
 
         parsed.append(
             NodeInfo(
@@ -180,6 +200,7 @@ def parse_clab_status(payload: str | Mapping[str, Any]) -> list[NodeInfo]:
                 gpus=gpus,
                 capabilities=_extract_capabilities(entry),
                 tags=tags,
+                cluster=cluster,
             )
         )
     return parsed
@@ -190,6 +211,8 @@ def is_node_feasible(node: NodeInfo, reqs: JobRequirements) -> bool:
     if not node.online:
         return False
     if node.name in reqs.exclude_nodes:
+        return False
+    if reqs.clusters and node.cluster not in {c.lower() for c in reqs.clusters}:
         return False
     if node.free_cpus < reqs.min_cpus:
         return False
@@ -225,7 +248,12 @@ def select_node(
         return None
 
     def score(n: NodeInfo) -> tuple[int, int, int, float, str]:
-        gpu_score = 1 if (reqs.prefer_gpu and n.gpus > 0) else 0
+        if reqs.prefer_gpu:
+            gpu_score = 1 if n.gpus > 0 else 0
+        elif reqs.prefer_cpu_only:
+            gpu_score = 1 if n.gpus == 0 else 0
+        else:
+            gpu_score = 0
         # Cap wall-time score so infinite/non-Slurm nodes rank cleanly above expiring ones
         wall_score = 10**9 if n.wall_remaining_sec is None else n.wall_remaining_sec
         # Bucket wall time into 10-minute bands so free CPUs dominate among healthy nodes

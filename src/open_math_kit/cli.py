@@ -9,6 +9,14 @@ from pathlib import Path
 from typing import Sequence
 
 from open_math_kit.axioms import STANDARD_AXIOMS, check_axiom_set
+from open_math_kit.certs import (
+    render_3col_unsat_lean,
+    render_disjoint_walks_no_lean,
+    render_disjoint_walks_yes_lean,
+    solve_3col_unsat,
+    solve_disjoint_walks_no,
+    solve_disjoint_walks_yes,
+)
 from open_math_kit.cluster import (
     JobRequirements,
     detect_local_node,
@@ -296,6 +304,48 @@ def _cmd_render_state(args: argparse.Namespace) -> int:
         return 1
 
 
+def _cmd_prove_3col(args: argparse.Namespace) -> int:
+    data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    edges = [(int(u), int(v)) for u, v in (data["edges"] if isinstance(data, dict) else data)]
+    n = int(data["n"]) if isinstance(data, dict) and "n" in data else None
+    cert = solve_3col_unsat(edges, n_vertices=n, max_nodes=args.max_nodes, top_edges=args.top_edges)
+    if cert is None:
+        print("Graph is 3-colorable or exceeded node budget", file=sys.stderr)
+        return 1
+    lean = render_3col_unsat_lean(args.theorem, edges, cert)
+    if args.output == "-":
+        sys.stdout.write(lean)
+    else:
+        Path(args.output).write_text(lean, encoding="utf-8")
+        print(json.dumps({"theorem": args.theorem, "nodes": cert.nodes, "output": args.output}, indent=2))
+    return 0
+
+
+def _cmd_prove_walks(args: argparse.Namespace) -> int:
+    data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    adj = [[int(v) for v in row] for row in data["adj"]]
+    p0, q0 = int(data["p0"]), int(data["q0"])
+    yes = solve_disjoint_walks_yes(adj, p0, q0)
+    if yes is not None:
+        lean = render_disjoint_walks_yes_lean(args.theorem, adj, p0, q0, yes)
+        kind = "yes"
+        meta = yes.to_dict()
+    else:
+        no = solve_disjoint_walks_no(adj, p0, q0, budget=args.budget)
+        if no is None:
+            print("Could not decide disjoint walks within budget", file=sys.stderr)
+            return 1
+        lean = render_disjoint_walks_no_lean(args.theorem, adj, p0, q0, no)
+        kind = "no"
+        meta = {"nodes": no.nodes}
+    if args.output == "-":
+        sys.stdout.write(lean)
+    else:
+        Path(args.output).write_text(lean, encoding="utf-8")
+        print(json.dumps({"theorem": args.theorem, "result": kind, "output": args.output, **meta}, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="open-math-kit",
@@ -412,6 +462,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit 1 with unified diff if output file is missing or stale",
     )
     p_state.set_defaults(func=_cmd_render_state)
+
+    p_c3 = sub.add_parser("prove-3col", help="Emit a standalone pure-kernel Lean 4 3-coloring UNSAT proof")
+    p_c3.add_argument("input", help="JSON file with edge list [[u,v], ...] or {\"edges\": ..., \"n\": ...}")
+    p_c3.add_argument("--theorem", default="not_three_colorable", help="Lean theorem name")
+    p_c3.add_argument("-o", "--output", default="-", help="Output .lean path (default: stdout)")
+    p_c3.add_argument("--max-nodes", type=int, default=8000)
+    p_c3.add_argument("--top-edges", type=int, default=30)
+    p_c3.set_defaults(func=_cmd_prove_3col)
+
+    p_wk = sub.add_parser("prove-walks", help="Emit a standalone pure-kernel Lean 4 proof for disjoint infinite walks")
+    p_wk.add_argument("input", help="JSON file {\"adj\": [[...], ...], \"p0\": int, \"q0\": int}")
+    p_wk.add_argument("--theorem", default="disjoint_walks_result", help="Lean theorem name")
+    p_wk.add_argument("-o", "--output", default="-", help="Output .lean path (default: stdout)")
+    p_wk.add_argument("--budget", type=int, default=4000)
+    p_wk.set_defaults(func=_cmd_prove_walks)
 
     return parser
 

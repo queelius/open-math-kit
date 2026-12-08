@@ -85,6 +85,76 @@ def test_cluster_capability_selection_and_wall_margin() -> None:
     assert picked_cpu.name == "worker-sat"
 
 
+def test_parse_clab_real_schema_list_gpus_drained_and_provisioning() -> None:
+    payload = {
+        "nodes": [
+            {
+                "id": "home-drained",
+                "name": "drained-box",
+                "cluster": "home",
+                "status": "online",
+                "drained": True,
+                "provisioning_only": False,
+                "cpus_total": 4,
+                "ram_gb_total": 32.0,
+                "gpus": [],
+                "capacity": {"free_cpus": 4, "free_ram_gb": 24.0, "wall_remaining_sec": None},
+            },
+            {
+                "id": "hpc-prov",
+                "name": "login-prov",
+                "cluster": "siuc",
+                "status": "online",
+                "drained": False,
+                "provisioning_only": True,
+                "cpus_total": 128,
+                "ram_gb_total": 512.0,
+                "gpus": [],
+                "capacity": {"free_cpus": 0, "free_ram_gb": 0.0, "wall_remaining_sec": None},
+            },
+            {
+                "id": "hpc-gpu",
+                "name": "gpu-node",
+                "cluster": "siue",
+                "status": "online",
+                "drained": False,
+                "provisioning_only": False,
+                "cpus_total": 60,
+                "ram_gb_total": 124.0,
+                "gpus": [{"index": 0, "name": "A100"}, {"index": 1, "name": "A100"}],
+                "capacity": {"free_cpus": 40, "free_ram_gb": 80.0, "wall_remaining_sec": 7200},
+            },
+            {
+                "id": "hpc-cpu",
+                "name": "cpu-node",
+                "cluster": "siue",
+                "status": "online",
+                "drained": False,
+                "provisioning_only": False,
+                "cpus_total": 62,
+                "ram_gb_total": 126.0,
+                "gpus": [],
+                "capacity": {"free_cpus": 30, "free_ram_gb": 64.0, "wall_remaining_sec": 7200},
+            },
+        ]
+    }
+    nodes = parse_clab_status(payload)
+    by_name = {n.name: n for n in nodes}
+    assert not by_name["drained-box"].online
+    assert not by_name["login-prov"].online
+    assert by_name["gpu-node"].gpus == 2
+    assert "gpu" in by_name["gpu-node"].capabilities
+    assert by_name["cpu-node"].cluster == "siue"
+
+    # Prefer CPU-only node over GPU node for CPU jobs
+    picked = select_node(
+        nodes,
+        JobRequirements(min_cpus=8, min_ram_gb=16, prefer_cpu_only=True, clusters=frozenset({"siue"})),
+    )
+    assert picked is not None
+    assert picked.name == "cpu-node"
+
+
 def test_cluster_cache_config_from_env(tmp_path: Path) -> None:
     env = {
         "OPEN_MATH_KIT_SHARED_CACHE": str(tmp_path / "shared"),
